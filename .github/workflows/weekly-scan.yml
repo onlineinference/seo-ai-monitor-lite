@@ -1,0 +1,21 @@
+name: Weekly SEO + AI Prompt Scan
+
+on:
+  workflow_dispatch:
+  # Uncomment to run automatically every Monday at 13:00 UTC once deployed:
+  # schedule:
+  #   - cron: "0 13 * * 1"
+
+jobs:
+  trigger-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger GSC Sync + 3-Surface Prompt Scan
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          APP_PASSWORD: ${{ secrets.APP_PASSWORD }}
+        run: |
+          curl --fail --silent --show-error -X POST "${APP_URL%/}/api/cron/run" \
+            -H "Authorization: Bearer ${APP_PASSWORD}" \
+            -H "Content-Type: application/json" \
+            -d '{"sync_gsc": true, "gsc_days": 28}'

@@ -1,0 +1,22 @@
+# Environments & secrets
+.env
+.env.*
+!.env.example
+
+# Local SQLite database
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Vite
+node_modules/
+frontend/dist/
+.DS_Store
