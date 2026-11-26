@@ -9,12 +9,16 @@ from openai import AsyncOpenAI
 
 from app.config import get_settings
 from app.db import get_brand_profile, get_conn, jloads
+from app.gsc import get_gsc_data_mode
 
 STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "best", "by", "for", "from",
     "how", "in", "is", "it", "of", "on", "or", "that", "the", "to", "top",
     "vs", "what", "which", "with", "your",
 }
+
+CANNIBALIZATION_MIN_IMPRESSIONS = 100
+CANNIBALIZATION_MAX_POS_SLIP = 1.5
 
 
 def _content_tokens(text: str) -> set[str]:
@@ -34,87 +38,134 @@ def _token_similarity(a: str, b: str) -> float:
     return round(0.55 * jaccard + 0.45 * containment, 4)
 
 
-async def ensure_gsc_embeddings(max_queries: int = 200) -> int:
-    """Optionally embeds top GSC queries with text-embedding-3-small (cached in SQLite)."""
+def _load_embedding_vectors() -> dict[str, np.ndarray]:
+    """Loads cached float32 vectors from text_embeddings in <1ms without JSON parsing."""
+    with get_conn() as conn:
+        rows = conn.execute("SELECT normalized_text, vector_blob FROM text_embeddings").fetchall()
+    out: dict[str, np.ndarray] = {}
+    for r in rows:
+        blob = r["vector_blob"]
+        if blob:
+            arr = np.frombuffer(blob, dtype=np.float32)
+            norm = float(np.linalg.norm(arr))
+            if norm > 0:
+                out[str(r["normalized_text"])] = arr / norm
+    return out
+
+
+async def ensure_semantic_embeddings(max_gsc_queries: int = 250) -> int:
+    """Embeds top GSC queries + tracked prompts + observed ChatGPT fan-out strings into text_embeddings."""
     settings = get_settings()
     if not settings.openai_api_key:
         return 0
 
     with get_conn() as conn:
-        rows = conn.execute(
+        existing = {
+            str(r["normalized_text"])
+            for r in conn.execute("SELECT normalized_text FROM text_embeddings").fetchall()
+        }
+        gsc_rows = conn.execute(
             """
-            SELECT query, SUM(impressions) AS imps
+            SELECT query, normalized_query, SUM(impressions) AS imps
             FROM gsc_rows
-            WHERE query_embedding_json IS NULL AND query != '(page-level aggregate)'
-            GROUP BY query
+            GROUP BY normalized_query
             ORDER BY imps DESC
             LIMIT ?
             """,
-            (max_queries,),
+            (max_gsc_queries,),
+        ).fetchall()
+        prompt_rows = conn.execute("SELECT prompt_text, seed_query FROM prompts").fetchall()
+        fanout_rows = conn.execute(
+            "SELECT fanout_queries_json FROM prompt_runs WHERE fanout_queries_json != '[]'"
         ).fetchall()
 
-    queries = [str(r["query"]) for r in rows if r["query"]]
-    if not queries:
+    candidates: dict[str, str] = {}
+    for r in gsc_rows:
+        nq = str(r["normalized_query"]).strip()
+        if nq and nq not in existing:
+            candidates[nq] = str(r["query"]).strip()
+    for p in prompt_rows:
+        for raw_t in (p["prompt_text"], p["seed_query"]):
+            s = str(raw_t or "").strip()
+            if s and s.lower() not in existing:
+                candidates[s.lower()] = s
+    for fr in fanout_rows:
+        for fq in jloads(fr["fanout_queries_json"], []):
+            s = str(fq or "").strip()
+            if s and s.lower() not in existing:
+                candidates[s.lower()] = s
+
+    if not candidates:
         return 0
 
+    items = list(candidates.items())[:300]
     try:
         client = AsyncOpenAI(api_key=settings.openai_api_key)
         resp = await client.embeddings.create(
             model="text-embedding-3-small",
-            input=queries,
+            input=[orig for _, orig in items],
         )
-        updates = [
-            (json.dumps(item.embedding), q)
-            for q, item in zip(queries, resp.data)
+        inserts = [
+            (norm_k, np.asarray(emb_item.embedding, dtype=np.float32).tobytes())
+            for (norm_k, _), emb_item in zip(items, resp.data)
         ]
         with get_conn() as conn:
             conn.executemany(
-                "UPDATE gsc_rows SET query_embedding_json = ? WHERE query = ?",
-                updates,
+                """
+                INSERT INTO text_embeddings (normalized_text, vector_blob, updated_at)
+                VALUES (?, ?, datetime('now'))
+                ON CONFLICT(normalized_text) DO UPDATE SET
+                    vector_blob = excluded.vector_blob,
+                    updated_at = datetime('now')
+                """,
+                inserts,
             )
-        return len(updates)
+        return len(inserts)
     except Exception:
         return 0
 
 
 def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
     with get_conn() as conn:
-        date_bounds = conn.execute(
-            "SELECT MIN(date) AS min_d, MAX(date) AS max_d, COUNT(DISTINCT date) AS d_cnt FROM gsc_rows"
-        ).fetchone()
-        has_multi_dates = bool(date_bounds and int(date_bounds["d_cnt"] or 0) >= 2)
-
-        mid_date = ""
-        if has_multi_dates:
-            distinct_dates = [
-                str(r["date"])
-                for r in conn.execute("SELECT DISTINCT date FROM gsc_rows ORDER BY date ASC").fetchall()
-            ]
-            mid_date = distinct_dates[len(distinct_dates) // 2 - 1]
+        distinct_dates = [
+            str(r["date"])
+            for r in conn.execute(
+                "SELECT DISTINCT date FROM gsc_rows WHERE source_mode = 'granular' ORDER BY date ASC"
+            ).fetchall()
+        ]
+        mid_date = (
+            distinct_dates[len(distinct_dates) // 2 - 1]
+            if len(distinct_dates) >= 2
+            else ""
+        )
 
         rows = conn.execute(
             """
             SELECT
                 g.query,
                 g.normalized_query,
+                MAX(g.source_mode) AS source_mode,
                 SUM(g.clicks) AS clicks,
                 SUM(g.impressions) AS impressions,
-                AVG(g.position) AS avg_position,
-                MAX(g.query_embedding_json) AS emb_json,
+                SUM(g.position * g.impressions) / NULLIF(SUM(g.impressions), 0) AS weighted_pos,
+                AVG(g.position) AS fallback_pos,
                 (
                     SELECT g2.canonical_url
                     FROM gsc_rows g2
-                    WHERE g2.normalized_query = g.normalized_query
+                    WHERE g2.normalized_query = g.normalized_query AND g2.canonical_url != ''
                     GROUP BY g2.canonical_url
                     ORDER BY SUM(g2.impressions) DESC
                     LIMIT 1
                 ) AS top_page,
-                SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.clicks ELSE 0 END) AS prev_clicks,
-                SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.impressions ELSE 0 END) AS prev_imps,
-                SUM(CASE WHEN ? != '' AND g.date > ? THEN g.clicks ELSE 0 END) AS curr_clicks,
-                SUM(CASE WHEN ? != '' AND g.date > ? THEN g.impressions ELSE 0 END) AS curr_imps,
+                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date <= ? THEN g.clicks ELSE 0 END) AS prev_clicks,
+                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date <= ? THEN g.impressions ELSE 0 END) AS prev_imps,
+                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date <= ? THEN g.position * g.impressions ELSE 0 END) AS prev_pos_num,
+                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date > ? THEN g.clicks ELSE 0 END) AS curr_clicks,
+                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date > ? THEN g.impressions ELSE 0 END) AS curr_imps,
+                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date > ? THEN g.position * g.impressions ELSE 0 END) AS curr_pos_num,
                 ks.has_ai_overview,
                 ks.aio_brand_cited,
+                ks.aio_brand_mentioned,
                 ks.brand_organic_position,
                 ks.top_organic_domains_json,
                 ks.paa_questions_json,
@@ -123,11 +174,17 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
                 ks.serp_features_json
             FROM gsc_rows g
             LEFT JOIN keyword_signals ks ON ks.normalized_query = g.normalized_query
-            WHERE g.query != '(page-level aggregate)'
             GROUP BY g.normalized_query
             ORDER BY impressions DESC
             """,
-            (mid_date, mid_date, mid_date, mid_date, mid_date, mid_date, mid_date, mid_date),
+            (
+                mid_date, mid_date,
+                mid_date, mid_date,
+                mid_date, mid_date,
+                mid_date, mid_date,
+                mid_date, mid_date,
+                mid_date, mid_date,
+            ),
         ).fetchall()
 
     out: list[dict[str, Any]] = []
@@ -135,11 +192,15 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
         clicks = int(r["clicks"] or 0)
         imps = int(r["impressions"] or 0)
         ctr = round(clicks / imps, 4) if imps > 0 else 0.0
+        w_pos = r["weighted_pos"] if r["weighted_pos"] is not None else r["fallback_pos"]
 
         prev_imps = int(r["prev_imps"] or 0)
         curr_imps = int(r["curr_imps"] or 0)
         prev_ctr = (int(r["prev_clicks"] or 0) / prev_imps) if prev_imps > 0 else None
         curr_ctr = (int(r["curr_clicks"] or 0) / curr_imps) if curr_imps > 0 else None
+        prev_pos = (float(r["prev_pos_num"] or 0.0) / prev_imps) if prev_imps > 0 else None
+        curr_pos = (float(r["curr_pos_num"] or 0.0) / curr_imps) if curr_imps > 0 else None
+
         ctr_delta_pct: float | None = None
         if prev_ctr and prev_ctr > 0 and curr_ctr is not None and prev_imps >= 20 and curr_imps >= 20:
             ctr_delta_pct = round(((curr_ctr - prev_ctr) / prev_ctr) * 100.0, 1)
@@ -148,25 +209,28 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
             {
                 "query": str(r["query"]),
                 "normalized_query": str(r["normalized_query"]),
+                "source_mode": str(r["source_mode"] or "granular"),
                 "top_page": str(r["top_page"] or ""),
                 "clicks": clicks,
                 "impressions": imps,
                 "ctr": ctr,
-                "avg_position": round(float(r["avg_position"] or 0.0), 1),
+                "avg_position": round(float(w_pos or 0.0), 1),
                 "prev_impressions": prev_imps,
                 "curr_impressions": curr_imps,
                 "prev_ctr": round(prev_ctr, 4) if prev_ctr is not None else None,
                 "curr_ctr": round(curr_ctr, 4) if curr_ctr is not None else None,
+                "prev_position": round(prev_pos, 1) if prev_pos is not None else None,
+                "curr_position": round(curr_pos, 1) if curr_pos is not None else None,
                 "ctr_delta_pct": ctr_delta_pct,
                 "has_ai_overview": bool(r["has_ai_overview"]) if r["has_ai_overview"] is not None else None,
                 "aio_brand_cited": bool(r["aio_brand_cited"]) if r["aio_brand_cited"] is not None else None,
+                "aio_brand_mentioned": bool(r["aio_brand_mentioned"]) if r["aio_brand_mentioned"] is not None else None,
                 "brand_organic_position": r["brand_organic_position"],
                 "top_organic_domains": jloads(r["top_organic_domains_json"], []),
                 "paa_questions": jloads(r["paa_questions_json"], []),
                 "related_searches": jloads(r["related_searches_json"], []),
                 "autocomplete": jloads(r["autocomplete_json"], []),
                 "serp_features": jloads(r["serp_features_json"], []),
-                "_emb": jloads(r["emb_json"], None),
             }
         )
     return out
@@ -175,48 +239,48 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
 def match_text_to_gsc(
     target_text: str,
     gsc_queries: list[dict[str, Any]],
-    target_vec: list[float] | None = None,
-    min_score: float = 0.48,
+    vec_map: dict[str, np.ndarray] | None = None,
+    min_token_score: float = 0.48,
+    min_embedding_score: float = 0.78,
 ) -> dict[str, Any] | None:
-    """Matches a fan-out search query or prompt to the closest GSC query via exact, cosine, or token overlap."""
+    """Matches a fan-out search query or prompt to the closest GSC query via exact, unit-normalized cosine, or token overlap."""
     if not target_text.strip() or not gsc_queries:
         return None
     norm = target_text.strip().lower()
 
     for g in gsc_queries:
         if g["normalized_query"] == norm:
-            return {**{k: v for k, v in g.items() if k != "_emb"}, "similarity": 1.0, "match_method": "exact"}
+            return {**g, "similarity": 1.0, "match_method": "exact"}
 
+    t_vec = vec_map.get(norm) if vec_map else None
     best_item: dict[str, Any] | None = None
     best_score = 0.0
     best_method = "token"
 
-    t_arr = np.asarray(target_vec, dtype=np.float32) if target_vec else None
-    t_norm = float(np.linalg.norm(t_arr)) if t_arr is not None else 0.0
-
     for g in gsc_queries:
-        tok_sim = _token_similarity(norm, g["normalized_query"])
-        score = tok_sim
+        gnorm = g["normalized_query"]
+        tok_sim = _token_similarity(norm, gnorm)
+        cand_ok = tok_sim >= min_token_score
+        score = tok_sim if cand_ok else 0.0
         method = "token"
 
-        if t_arr is not None and t_norm > 0 and g.get("_emb"):
-            g_arr = np.asarray(g["_emb"], dtype=np.float32)
-            denom = t_norm * float(np.linalg.norm(g_arr))
-            if denom > 0:
-                cos_sim = float(np.dot(t_arr, g_arr) / denom)
-                if cos_sim >= 0.78 and cos_sim > score:
+        if t_vec is not None and vec_map is not None:
+            g_vec = vec_map.get(gnorm)
+            if g_vec is not None and g_vec.shape == t_vec.shape:
+                cos_sim = float(np.dot(t_vec, g_vec))
+                if cos_sim >= min_embedding_score and cos_sim > score:
                     score = round(cos_sim, 4)
                     method = "embedding"
+                    cand_ok = True
 
-        if score > best_score:
+        if cand_ok and score > best_score:
             best_score = score
             best_item = g
             best_method = method
 
-    min_needed = 0.78 if best_method == "embedding" else min_score
-    if best_item and best_score >= min_needed:
+    if best_item is not None:
         return {
-            **{k: v for k, v in best_item.items() if k != "_emb"},
+            **best_item,
             "similarity": round(best_score, 3),
             "match_method": best_method,
         }
@@ -245,10 +309,15 @@ def _latest_runs_by_prompt() -> dict[int, dict[str, dict[str, Any]]]:
             "prompt_id": pid,
             "surface": str(r["surface"]),
             "model_version": str(r["model_version"]),
+            "queried_text": str(r["queried_text"] or ""),
             "raw_markdown": str(r["raw_markdown"]),
             "has_surface_answer": bool(r["has_surface_answer"]),
             "brand_mentioned": bool(r["brand_mentioned"]),
             "brand_rank": r["brand_rank"],
+            "explicit_list_rank": r["explicit_list_rank"],
+            "mention_order": r["mention_order"],
+            "competitor_mention_count": int(r["competitor_mention_count"] or 0),
+            "rank_display": r["rank_display"],
             "brand_cited": bool(r["brand_cited"]),
             "brand_organic_position": r["brand_organic_position"],
             "citations": jloads(r["citations_json"], []),
@@ -264,12 +333,11 @@ def _latest_runs_by_prompt() -> dict[int, dict[str, dict[str, Any]]]:
 
 def list_prompts_matrix() -> dict[str, Any]:
     gsc_queries = _load_aggregated_gsc_queries()
+    vec_map = _load_embedding_vectors()
     latest_map = _latest_runs_by_prompt()
 
     with get_conn() as conn:
-        prompt_rows = conn.execute(
-            "SELECT * FROM prompts ORDER BY id DESC"
-        ).fetchall()
+        prompt_rows = conn.execute("SELECT * FROM prompts ORDER BY id DESC").fetchall()
 
     items: list[dict[str, Any]] = []
     surface_totals = {
@@ -281,7 +349,7 @@ def list_prompts_matrix() -> dict[str, Any]:
         pid = int(p["id"])
         p_surfaces = latest_map.get(pid, {})
         seed_or_text = str(p["seed_query"] or p["prompt_text"])
-        matched_gsc = match_text_to_gsc(seed_or_text, gsc_queries)
+        matched_gsc = match_text_to_gsc(seed_or_text, gsc_queries, vec_map)
 
         compact_surfaces: dict[str, Any] = {}
         for s_name in ("ai_overview", "ai_mode", "chatgpt"):
@@ -298,8 +366,10 @@ def list_prompts_matrix() -> dict[str, Any]:
 
             compact_surfaces[s_name] = {
                 "has_surface_answer": run["has_surface_answer"],
+                "queried_text": run["queried_text"],
                 "brand_mentioned": run["brand_mentioned"],
                 "brand_rank": run["brand_rank"],
+                "rank_display": run["rank_display"],
                 "brand_cited": run["brand_cited"],
                 "brand_organic_position": run["brand_organic_position"],
                 "citation_count": len(run["citations"]),
@@ -322,6 +392,7 @@ def list_prompts_matrix() -> dict[str, Any]:
                         "clicks": matched_gsc["clicks"],
                         "impressions": matched_gsc["impressions"],
                         "avg_position": matched_gsc["avg_position"],
+                        "match_method": matched_gsc["match_method"],
                     }
                     if matched_gsc
                     else None
@@ -348,6 +419,7 @@ def list_prompts_matrix() -> dict[str, Any]:
 
 def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
     gsc_queries = _load_aggregated_gsc_queries()
+    vec_map = _load_embedding_vectors()
     latest_map = _latest_runs_by_prompt()
 
     with get_conn() as conn:
@@ -359,7 +431,7 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
     for run in surfaces_detail.values():
         enriched_fanouts: list[dict[str, Any]] = []
         for fq in run.get("fanout_queries") or []:
-            m = match_text_to_gsc(str(fq), gsc_queries)
+            m = match_text_to_gsc(str(fq), gsc_queries, vec_map)
             enriched_fanouts.append(
                 {
                     "query_text": str(fq),
@@ -370,6 +442,7 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
                             "impressions": m["impressions"],
                             "avg_position": m["avg_position"],
                             "similarity": m["similarity"],
+                            "match_method": m["match_method"],
                         }
                         if m
                         else None
@@ -378,52 +451,67 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
             )
         run["fanout_details"] = enriched_fanouts
 
-    matched_gsc = match_text_to_gsc(str(prow["seed_query"] or prow["prompt_text"]), gsc_queries)
+    matched_gsc = match_text_to_gsc(
+        str(prow["seed_query"] or prow["prompt_text"]), gsc_queries, vec_map
+    )
     return {
         "id": int(prow["id"]),
         "prompt_text": str(prow["prompt_text"]),
         "intent_type": str(prow["intent_type"]),
         "seed_query": str(prow["seed_query"]),
         "source": str(prow["source"]),
-        "matched_gsc": (
-            {k: v for k, v in matched_gsc.items() if not k.startswith("_")}
-            if matched_gsc
-            else None
-        ),
+        "matched_gsc": matched_gsc,
         "surfaces": surfaces_detail,
     }
 
 
-def get_keyword_bridge(search: str | None = None) -> dict[str, Any]:
+def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
+    data_mode = get_gsc_data_mode()
     gsc_queries = _load_aggregated_gsc_queries()
+    vec_map = _load_embedding_vectors()
     latest_map = _latest_runs_by_prompt()
 
     with get_conn() as conn:
         prompt_rows = conn.execute("SELECT * FROM prompts").fetchall()
-        page_rows = conn.execute(
-            """
-            SELECT
-                canonical_url,
-                SUM(clicks) AS clicks,
-                SUM(impressions) AS impressions,
-                AVG(position) AS avg_position,
-                (
-                    SELECT g2.query
-                    FROM gsc_rows g2
-                    WHERE g2.canonical_url = gsc_rows.canonical_url
-                      AND g2.query != '(page-level aggregate)'
-                    GROUP BY g2.query
-                    ORDER BY SUM(g2.impressions) DESC
-                    LIMIT 1
-                ) AS top_query
-            FROM gsc_rows
-            GROUP BY canonical_url
-            ORDER BY impressions DESC
-            LIMIT 60
-            """
-        ).fetchall()
+        if data_mode == "zip_aggregate_snapshot":
+            page_rows = conn.execute(
+                """
+                SELECT
+                    canonical_url,
+                    clicks,
+                    impressions,
+                    position AS avg_position,
+                    '' AS top_query
+                FROM gsc_page_snapshots
+                ORDER BY impressions DESC
+                """
+            ).fetchall()
+        else:
+            page_rows = conn.execute(
+                """
+                SELECT
+                    canonical_url,
+                    SUM(clicks) AS clicks,
+                    SUM(impressions) AS impressions,
+                    COALESCE(
+                        SUM(position * impressions) / NULLIF(SUM(impressions), 0),
+                        AVG(position)
+                    ) AS avg_position,
+                    (
+                        SELECT g2.query
+                        FROM gsc_rows g2
+                        WHERE g2.canonical_url = gsc_rows.canonical_url
+                        GROUP BY g2.query
+                        ORDER BY SUM(g2.impressions) DESC
+                        LIMIT 1
+                    ) AS top_query
+                FROM gsc_rows
+                WHERE canonical_url != ''
+                GROUP BY canonical_url
+                ORDER BY impressions DESC
+                """
+            ).fetchall()
 
-    # Map citations by canonical URL across latest surface runs
     citations_by_url: dict[str, set[str]] = {}
     citation_count_by_url: dict[str, int] = {}
     fanout_matches: list[dict[str, Any]] = []
@@ -433,9 +521,8 @@ def get_keyword_bridge(search: str | None = None) -> dict[str, Any]:
     prompt_text_by_id = {int(p["id"]): str(p["prompt_text"]) for p in prompt_rows}
 
     for p in prompt_rows:
-        pid = int(p["id"])
         ptxt = str(p["prompt_text"])
-        m_prompt = match_text_to_gsc(str(p["seed_query"] or ptxt), gsc_queries)
+        m_prompt = match_text_to_gsc(str(p["seed_query"] or ptxt), gsc_queries, vec_map)
         if m_prompt:
             prompts_by_gsc.setdefault(m_prompt["normalized_query"], []).append(ptxt)
 
@@ -450,7 +537,7 @@ def get_keyword_bridge(search: str | None = None) -> dict[str, Any]:
 
             for fq in run.get("fanout_queries") or []:
                 fq_str = str(fq)
-                m = match_text_to_gsc(fq_str, gsc_queries)
+                m = match_text_to_gsc(fq_str, gsc_queries, vec_map)
                 if m:
                     fanout_hits_by_gsc[m["normalized_query"]] = (
                         fanout_hits_by_gsc.get(m["normalized_query"], 0) + 1
@@ -462,6 +549,7 @@ def get_keyword_bridge(search: str | None = None) -> dict[str, Any]:
                         "prompt_id": pid,
                         "prompt_text": ptxt,
                         "matched_gsc_query": m["query"] if m else None,
+                        "match_method": m["match_method"] if m else None,
                         "similarity": m["similarity"] if m else None,
                         "gsc_clicks": m["clicks"] if m else None,
                         "gsc_impressions": m["impressions"] if m else None,
@@ -474,10 +562,10 @@ def get_keyword_bridge(search: str | None = None) -> dict[str, Any]:
     for g in gsc_queries:
         if needle and needle not in g["normalized_query"] and needle not in g["top_page"].lower():
             continue
-        clean_g = {k: v for k, v in g.items() if k != "_emb"}
-        clean_g["mapped_prompts"] = prompts_by_gsc.get(g["normalized_query"], [])
-        clean_g["fanout_hit_count"] = fanout_hits_by_gsc.get(g["normalized_query"], 0)
-        enriched_queries.append(clean_g)
+        item = dict(g)
+        item["mapped_prompts"] = prompts_by_gsc.get(g["normalized_query"], [])
+        item["fanout_hit_count"] = fanout_hits_by_gsc.get(g["normalized_query"], 0)
+        enriched_queries.append(item)
 
     pages: list[dict[str, Any]] = []
     for pr in page_rows:
@@ -501,70 +589,110 @@ def get_keyword_bridge(search: str | None = None) -> dict[str, Any]:
         )
 
     return {
-        "queries": enriched_queries[:80],
+        "data_mode": data_mode,
+        "queries": enriched_queries,
         "pages": pages,
         "fanout_matches": fanout_matches,
     }
 
 
+def get_keyword_bridge(search: str | None = None, limit: int = 200) -> dict[str, Any]:
+    full = _build_full_bridge_data(search=search)
+    return {
+        "data_mode": full["data_mode"],
+        "total_queries": len(full["queries"]),
+        "total_pages": len(full["pages"]),
+        "queries": full["queries"][:limit],
+        "pages": full["pages"][:limit],
+        "fanout_matches": full["fanout_matches"],
+    }
+
+
 def compute_opportunities() -> list[dict[str, Any]]:
-    bridge = get_keyword_bridge()
+    """Computes opportunities across ALL un-truncated GSC queries, pages, and fan-out matches."""
+    bridge = _build_full_bridge_data()
     latest_map = _latest_runs_by_prompt()
     opportunities: list[dict[str, Any]] = []
 
-    # 1. AIO Zero-Click CTR Cannibalization
+    # 1. Position-controlled CTR Drop / AIO Cannibalization
     for q in bridge["queries"]:
         delta = q.get("ctr_delta_pct")
-        if (
-            delta is not None
-            and delta <= -20.0
-            and q["curr_impressions"] >= max(25, int(q["prev_impressions"] * 0.85))
-        ):
-            aio_note = ""
-            if q["has_ai_overview"] is True:
-                aio_note = (
-                    " (Confirmed AI Overview active — your brand IS cited)"
-                    if q["aio_brand_cited"]
-                    else " (Confirmed AI Overview active — your brand is NOT cited)"
-                )
-            opportunities.append(
-                {
-                    "type": "aio_ctr_cannibalization",
-                    "priority": min(98, int(68 + abs(delta) * 0.4 + min(15, q["impressions"] / 100))),
-                    "title": f"CTR dropped {delta}% while impressions held on \"{q['query']}\"",
-                    "summary": (
-                        f"Impressions moved {q['prev_impressions']:,} -> {q['curr_impressions']:,} at pos {q['avg_position']}, "
-                        f"while CTR fell from {(q['prev_ctr'] or 0)*100:.1f}% to {(q['curr_ctr'] or 0)*100:.1f}%{aio_note}."
-                    ),
-                    "action": (
-                        f"Inspect SERP signals for \"{q['query']}\", structure concise 40–60 word answer blocks on "
-                        f"{q['top_page']} to win the AI Overview citation, and track follow-up buyer prompts."
-                    ),
-                    "metric_badge": f"{delta}% CTR",
-                    "query": q["query"],
-                    "url": q["top_page"],
-                }
-            )
+        prev_imps = q.get("prev_impressions") or 0
+        curr_imps = q.get("curr_impressions") or 0
+        prev_pos = q.get("prev_position")
+        curr_pos = q.get("curr_position")
 
-    # 2. Striking-Distance GSC Queries Feeding ChatGPT Fan-Out
+        if (
+            delta is None
+            or delta > -20.0
+            or prev_imps < CANNIBALIZATION_MIN_IMPRESSIONS
+            or curr_imps < max(CANNIBALIZATION_MIN_IMPRESSIONS, int(prev_imps * 0.85))
+            or prev_pos is None
+            or curr_pos is None
+            or (curr_pos - prev_pos) > CANNIBALIZATION_MAX_POS_SLIP
+        ):
+            continue
+
+        # If live SERP check already proved NO AI Overview is present, do not attribute to AIO
+        if q["has_ai_overview"] is False:
+            continue
+
+        if q["has_ai_overview"] is True:
+            opp_type = "aio_ctr_cannibalization"
+            cite_status = (
+                "Confirmed AI Overview active — your domain IS cited in reference cards"
+                if q["aio_brand_cited"]
+                else (
+                    "Confirmed AI Overview active — brand mentioned in text, but 0 cited links"
+                    if q.get("aio_brand_mentioned")
+                    else "Confirmed AI Overview active — your brand is NOT cited"
+                )
+            )
+            title = f"Confirmed AIO CTR Cannibalization ({delta}% CTR) on \"{q['query']}\""
+        else:
+            opp_type = "suspected_zero_click_drop"
+            cite_status = "SERP not checked yet — click Signals in Tab 2 to verify AI Overview presence"
+            title = f"Suspected Zero-Click CTR Drop ({delta}% CTR) on \"{q['query']}\""
+
+        opportunities.append(
+            {
+                "type": opp_type,
+                "priority": min(98, int(68 + abs(delta) * 0.35 + min(18, q["impressions"] / 200))),
+                "title": title,
+                "summary": (
+                    f"Impressions held ({prev_imps:,} -> {curr_imps:,}) and impression-weighted position stayed stable "
+                    f"({prev_pos} -> {curr_pos}), while CTR fell from {(q['prev_ctr'] or 0)*100:.1f}% to {(q['curr_ctr'] or 0)*100:.1f}%. "
+                    f"{cite_status}."
+                ),
+                "action": (
+                    f"Structure concise 40–60 word direct answers and comparison tables on {q['top_page'] or 'the ranking page'} "
+                    f"to win the AI Overview citation card, and track buyer follow-up prompts."
+                ),
+                "metric_badge": f"{delta}% CTR · Pos {curr_pos}",
+                "query": q["query"],
+                "url": q["top_page"],
+            }
+        )
+
+    # 2. Striking-Distance GSC Queries Feeding Observed Search Fan-Out
     seen_fanout_gsc: set[str] = set()
     for fm in bridge["fanout_matches"]:
         mq = fm.get("matched_gsc_query")
         pos = fm.get("gsc_position")
         imps = fm.get("gsc_impressions") or 0
-        if mq and mq not in seen_fanout_gsc and pos and 3.2 <= float(pos) <= 22.0:
+        if mq and mq not in seen_fanout_gsc and pos and 3.2 <= float(pos) <= 22.0 and imps >= 50:
             seen_fanout_gsc.add(mq)
             opportunities.append(
                 {
                     "type": "striking_distance_fanout",
-                    "priority": min(95, int(64 + min(24, imps / 50))),
-                    "title": f"ChatGPT searched \"{fm['fanout_query']}\" — you rank Pos {pos} on \"{mq}\"",
+                    "priority": min(95, int(62 + min(26, imps / 120))),
+                    "title": f"OpenAI web_search ran \"{fm['fanout_query']}\" — you rank Pos {pos} on \"{mq}\"",
                     "summary": (
-                        f"When answering \"{fm['prompt_text']}\", ChatGPT executed a web search matching your GSC query "
-                        f"\"{mq}\" ({imps:,} impressions, avg pos {pos})."
+                        f"When answering \"{fm['prompt_text']}\", OpenAI's web_search tool executed a query matching your GSC keyword "
+                        f"\"{mq}\" ({imps:,} impressions, weighted pos {pos}, {fm['match_method']} match)."
                     ),
                     "action": (
-                        f"Lifting \"{mq}\" from position {pos} into the Top 3 directly improves retrieval odds for conversational ChatGPT & AI Mode answers."
+                        f"Lifting \"{mq}\" from position {pos} into the Top 3 directly improves retrieval odds for grounded AI answers."
                     ),
                     "metric_badge": f"Pos {pos}",
                     "query": mq,
@@ -587,19 +715,20 @@ def compute_opportunities() -> list[dict[str, Any]]:
     )
 
     for pg in bridge["pages"]:
-        if pg["impressions"] >= 100 and 0 < pg["avg_position"] <= 12.0 and pg["total_ai_citations"] == 0:
+        if pg["impressions"] >= 200 and 0 < pg["avg_position"] <= 12.0 and pg["total_ai_citations"] == 0:
+            lead_q = f" led by \"{pg['top_query']}\"" if pg["top_query"] else ""
             opportunities.append(
                 {
                     "type": "high_seo_zero_ai_page",
-                    "priority": min(92, int(55 + min(30, pg["impressions"] / 60))),
+                    "priority": min(92, int(54 + min(30, pg["impressions"] / 150))),
                     "title": f"High-SEO / Zero-AI-Citation Page: {pg['canonical_url']}",
                     "summary": (
-                        f"Earns {pg['impressions']:,} GSC impressions ({pg['clicks']:,} clicks, avg pos {pg['avg_position']}) "
-                        f"led by \"{pg['top_query']}\", yet received 0 citations across AI Overviews, AI Mode, and ChatGPT"
+                        f"Earns {pg['impressions']:,} GSC impressions ({pg['clicks']:,} clicks, weighted pos {pg['avg_position']})"
+                        f"{lead_q}, yet received 0 owned citations across AI Overviews, AI Mode, and OpenAI web_search"
                         + (f" while AI cited {rival_hint}." if rival_hint else ".")
                     ),
                     "action": (
-                        "Add extractable comparison tables, clear H2 question-and-answer blocks, and verifiable benchmarks so AI surfaces cite this URL."
+                        "Add extractable comparison tables, clear H2 question-and-answer blocks, and original data benchmarks so AI surfaces cite this URL."
                     ),
                     "metric_badge": f"{pg['impressions']:,} impr · 0 AI links",
                     "query": pg["top_query"],
@@ -608,7 +737,7 @@ def compute_opportunities() -> list[dict[str, Any]]:
             )
 
     opportunities.sort(key=lambda x: x["priority"], reverse=True)
-    return opportunities[:18]
+    return opportunities[:24]
 
 
 async def synthesize_prompts_from_gsc(
@@ -626,7 +755,6 @@ async def synthesize_prompts_from_gsc(
         if not seeds:
             seeds = [{"query": seed_query, "impressions": 0, "avg_position": 0.0, "paa_questions": [], "autocomplete": []}]
     else:
-        # Prioritize CTR-dropping + high-impression queries
         seeds = sorted(
             gsc_queries,
             key=lambda g: ((1 if (g.get("ctr_delta_pct") or 0) <= -15 else 0), g["impressions"]),
@@ -660,7 +788,8 @@ async def synthesize_prompts_from_gsc(
                     "role": "system",
                     "content": (
                         "Convert raw Google Search Console queries and SERP People Also Ask questions into natural, "
-                        "high-intent prompts real buyers ask Google AI Mode, AI Overviews, and ChatGPT.\n"
+                        "high-intent prompts real buyers ask Google AI Mode and ChatGPT, while preserving the exact `seed_query` "
+                        "for Google AI Overview & organic SERP checks.\n"
                         "Rules:\n"
                         "1. Do NOT include the target brand name in discovery prompts so we test unbiased recall.\n"
                         "2. Vary intent_type across: evaluation | comparison | best_for | implementation.\n"
@@ -682,7 +811,6 @@ async def synthesize_prompts_from_gsc(
         parsed = json.loads(resp.choices[0].message.content or "{}")
         generated = parsed.get("prompts") or []
     else:
-        # Clean deterministic fallback when OPENAI_API_KEY is not configured yet
         templates = [
             ("What is the best tool or workflow for {q}?", "best_for"),
             ("How do SEO teams handle {q} at scale, and which platforms help most?", "implementation"),
@@ -722,4 +850,5 @@ async def synthesize_prompts_from_gsc(
                 if row:
                     saved.append(dict(row))
 
+    await ensure_semantic_embeddings()
     return {"generated": generated, "saved_count": len(saved)}

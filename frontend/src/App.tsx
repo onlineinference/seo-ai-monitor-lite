@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   Building2,
   CheckCircle2,
   Database,
@@ -17,7 +18,7 @@ import { KeywordBridgeTab } from "./components/KeywordBridgeTab";
 import { OpportunitiesSyncTab } from "./components/OpportunitiesSyncTab";
 
 const TABS = [
-  { id: "prompts", label: "1. Prompt Monitor (AIO · AI Mode · ChatGPT)", icon: MessageSquare },
+  { id: "prompts", label: "1. Prompt Monitor (AIO · AI Mode · OpenAI Web)", icon: MessageSquare },
   { id: "bridge", label: "2. GSC & SERP Keyword Bridge", icon: Layers },
   { id: "opportunities", label: "3. Opportunities & Data Sync", icon: TrendingUp },
 ] as const;
@@ -79,6 +80,22 @@ export function App() {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-400 flex items-center justify-center text-xs">
         Connecting to SEO + AI Prompt Monitor...
+      </div>
+    );
+  }
+
+  if (authState?.cloud_misconfigured) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+        <div className="w-full max-w-md rounded-xl border border-amber-500/40 bg-slate-900/90 p-6 space-y-3">
+          <div className="flex items-center gap-2.5 text-amber-300 font-semibold text-sm">
+            <AlertTriangle className="w-5 h-5" />
+            Set `APP_PASSWORD` to Unlock Cloud Instance
+          </div>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            This deployment is running on cloud infrastructure without `APP_PASSWORD` set. To prevent strangers from spending your OpenAI and SerpApi credits, add `APP_PASSWORD=...` in your cloud service variables and refresh.
+          </p>
+        </div>
       </div>
     );
   }
@@ -150,7 +167,7 @@ export function App() {
                 <span className="text-[11px] font-normal text-indigo-400">Lite</span>
               </div>
               <div className="text-[11px] text-slate-400">
-                AI Overviews, AI Mode &amp; ChatGPT &harr; Search Console &amp; SERP Signals
+                AI Overviews, AI Mode &amp; OpenAI Web Search &harr; Search Console &amp; SERP Signals
               </div>
             </div>
 
@@ -174,7 +191,7 @@ export function App() {
                   ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                   : "border-slate-800 bg-slate-900 text-slate-500"
               }`}
-              title="Powers Google AI Overviews, AI Mode, Organic Top 10 & PAA"
+              title="Powers Google AI Overviews, AI Mode, Organic Top 10 & PAA (2-3 credits/prompt)"
             >
               <CheckCircle2 className="w-3 h-3" />
               SerpApi {status?.serpapi_configured ? "Ready" : "Missing"}
@@ -185,7 +202,7 @@ export function App() {
                   ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
                   : "border-slate-800 bg-slate-900 text-slate-500"
               }`}
-              title="Powers ChatGPT Web Search, Fan-Out Capture & Prompt Synthesis"
+              title="Powers OpenAI Responses API web_search (ChatGPT proxy), embeddings & prompt synthesis"
             >
               <CheckCircle2 className="w-3 h-3" />
               OpenAI {status?.openai_configured ? "Ready" : "Missing"}
@@ -276,7 +293,7 @@ export function App() {
       {showBrandModal && brand && (
         <BrandModal
           initial={brand}
-          gscSites={status?.gsc_accessible_sites || []}
+          gscConfigured={Boolean(status?.gsc_api_configured)}
           onClose={() => setShowBrandModal(false)}
           onSaved={() => {
             setShowBrandModal(false);
@@ -291,12 +308,12 @@ export function App() {
 
 function BrandModal({
   initial,
-  gscSites,
+  gscConfigured,
   onClose,
   onSaved,
 }: {
   initial: BrandProfile;
-  gscSites: string[];
+  gscConfigured: boolean;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -309,6 +326,14 @@ function BrandModal({
   const [gscSiteUrl, setGscSiteUrl] = useState(initial.gsc_site_url);
   const [location, setLocation] = useState(initial.location);
   const [gl, setGl] = useState(initial.gl);
+
+  // Lazy load accessible GSC properties only when modal opens & credentials exist
+  const { data: gscSitesData } = useQuery({
+    queryKey: ["gsc-sites"],
+    queryFn: api.getGscSites,
+    enabled: gscConfigured,
+  });
+  const gscSites = gscSitesData?.sites || [];
 
   const saveMut = useMutation({
     mutationFn: () => {

@@ -7,15 +7,52 @@ on:
   #   - cron: "0 13 * * 1"
 
 jobs:
-  trigger-scan:
+  trigger-and-poll-scan:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger GSC Sync + 3-Surface Prompt Scan
+      - name: Start Async Scan & Poll Until Complete
         env:
           APP_URL: ${{ secrets.APP_URL }}
           APP_PASSWORD: ${{ secrets.APP_PASSWORD }}
         run: |
-          curl --fail --silent --show-error -X POST "${APP_URL%/}/api/cron/run" \
-            -H "Authorization: Bearer ${APP_PASSWORD}" \
-            -H "Content-Type: application/json" \
-            -d '{"sync_gsc": true, "gsc_days": 28}'
+          python3 - <<'PY'
+          import json, os, sys, time, urllib.request, urllib.error
+
+          base = os.environ["APP_URL"].rstrip("/")
+          pwd = os.environ["APP_PASSWORD"].strip()
+          if not base or not pwd:
+              sys.exit("Both APP_URL and APP_PASSWORD repository secrets are required.")
+
+          def call_api(method: str, path: str, body: dict | None = None) -> dict:
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              req = urllib.request.Request(
+                  f"{base}{path}",
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {pwd}",
+                      "Content-Type": "application/json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          job = call_api("POST", "/api/cron/run", {"sync_gsc": True, "gsc_days": 28})
+          job_id = job["job_id"]
+          print(f"Started scan job {job_id} ({job['total_prompts']} prompts across {job['surfaces']})")
+
+          deadline = time.time() + 900  # 15-minute ceiling
+          while time.time() < deadline:
+              time.sleep(5)
+              state = call_api("GET", f"/api/jobs/{job_id}")
+              st = state["status"]
+              print(f"Progress: {state['completed_prompts']}/{state['total_prompts']} prompts ({st})")
+              if st in ("completed", "failed"):
+                  if state.get("errors"):
+                      print("Warnings/Errors:", "; ".join(state["errors"][:5]))
+                  if st == "failed":
+                      sys.exit(f"Scan job {job_id} failed.")
+                  sys.exit(0)
+
+          sys.exit(f"Timed out waiting for scan job {job_id}.")
+          PY

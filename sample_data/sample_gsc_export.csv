@@ -1,17 +1,17 @@
 date,query,page,clicks,impressions,ctr,position
-2026-11-01,technical seo audit checklist,https://acme-seo.io/guides/technical-seo-audit,42,520,0.0808,3.2
-2026-11-18,technical seo audit checklist,https://acme-seo.io/guides/technical-seo-audit,23,560,0.0411,3.1
-2026-11-01,how to track ai overviews in search console,https://acme-seo.io/blog/track-ai-overviews-gsc,38,610,0.0623,2.8
-2026-11-18,how to track ai overviews in search console,https://acme-seo.io/blog/track-ai-overviews-gsc,19,690,0.0275,2.7
-2026-11-01,best enterprise seo crawler tools,https://acme-seo.io/comparisons/enterprise-seo-crawlers,14,430,0.0326,6.4
-2026-11-18,best enterprise seo crawler tools,https://acme-seo.io/comparisons/enterprise-seo-crawlers,16,470,0.0340,6.1
-2026-11-01,log file analysis for seo,https://acme-seo.io/features/log-file-analyzer,29,390,0.0744,4.5
-2026-11-18,log file analysis for seo,https://acme-seo.io/features/log-file-analyzer,31,415,0.0747,4.2
-2026-11-01,javascript rendering seo issues,https://acme-seo.io/guides/javascript-seo-rendering,51,780,0.0654,2.4
-2026-11-18,javascript rendering seo issues,https://acme-seo.io/guides/javascript-seo-rendering,49,810,0.0605,2.3
-2026-11-01,internal linking optimization tool,https://acme-seo.io/features/internal-link-graph,11,310,0.0355,7.8
-2026-11-18,internal linking optimization tool,https://acme-seo.io/features/internal-link-graph,12,340,0.0353,7.4
-2026-11-01,programmatic seo internal linking,https://acme-seo.io/guides/programmatic-seo-architecture,22,490,0.0449,5.1
-2026-11-18,programmatic seo internal linking,https://acme-seo.io/guides/programmatic-seo-architecture,11,530,0.0208,5.0
-2026-11-01,screaming frog alternatives cloud crawler,https://acme-seo.io/comparisons/enterprise-seo-crawlers,9,280,0.0321,8.2
-2026-11-18,screaming frog alternatives cloud crawler,https://acme-seo.io/comparisons/enterprise-seo-crawlers,11,305,0.0361,7.9
+2026-11-01,technical seo audit checklist,https://acme-seo.io/guides/technical-seo-audit,98,1240,0.0790,3.2
+2026-11-18,technical seo audit checklist,https://acme-seo.io/guides/technical-seo-audit,54,1320,0.0409,3.1
+2026-11-01,how to track ai overviews in search console,https://acme-seo.io/blog/track-ai-overviews-gsc,94,1510,0.0623,2.8
+2026-11-18,how to track ai overviews in search console,https://acme-seo.io/blog/track-ai-overviews-gsc,47,1690,0.0278,2.7
+2026-11-01,best enterprise seo crawler tools,https://acme-seo.io/comparisons/enterprise-seo-crawlers,31,940,0.0330,6.4
+2026-11-18,best enterprise seo crawler tools,https://acme-seo.io/comparisons/enterprise-seo-crawlers,35,1020,0.0343,6.1
+2026-11-01,log file analysis for seo,https://acme-seo.io/features/log-file-analyzer,64,860,0.0744,4.5
+2026-11-18,log file analysis for seo,https://acme-seo.io/features/log-file-analyzer,69,915,0.0754,4.2
+2026-11-01,javascript rendering seo issues,https://acme-seo.io/guides/javascript-seo-rendering,118,1820,0.0648,2.4
+2026-11-18,javascript rendering seo issues,https://acme-seo.io/guides/javascript-seo-rendering,116,1910,0.0607,2.3
+2026-11-01,internal linking optimization tool,https://acme-seo.io/features/internal-link-graph,26,730,0.0356,7.8
+2026-11-18,internal linking optimization tool,https://acme-seo.io/features/internal-link-graph,29,810,0.0358,7.4
+2026-11-01,programmatic seo internal linking,https://acme-seo.io/guides/programmatic-seo-architecture,52,1150,0.0452,5.1
+2026-11-18,programmatic seo internal linking,https://acme-seo.io/guides/programmatic-seo-architecture,26,1240,0.0210,5.0
+2026-11-01,screaming frog alternatives cloud crawler,https://acme-seo.io/comparisons/enterprise-seo-crawlers,21,640,0.0328,8.2
+2026-11-18,screaming frog alternatives cloud crawler,https://acme-seo.io/comparisons/enterprise-seo-crawlers,25,695,0.0360,7.9

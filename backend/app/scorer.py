@@ -151,7 +151,7 @@ def score_surface_response(
     organic_top10: list[dict[str, Any]],
     brand: dict[str, Any],
 ) -> dict[str, Any]:
-    """Deterministic brand mention, rank, citation category, and organic rank scorer."""
+    """Deterministic brand mention, explicit list rank vs. mention order, citation category, and organic rank."""
     owned_domain = extract_domain(brand.get("domain", ""))
     aliases = [str(a) for a in (brand.get("aliases") or []) if a]
     competitors = brand.get("competitors") or []
@@ -161,7 +161,7 @@ def score_surface_response(
 
     first_off = _first_offset(raw_markdown, brand_patterns)
     brand_mentioned = first_off is not None
-    explicit_rank = _numbered_list_rank(raw_markdown, brand_patterns) if brand_mentioned else None
+    explicit_list_rank = _numbered_list_rank(raw_markdown, brand_patterns) if brand_mentioned else None
 
     entity_offsets: list[tuple[str, int]] = []
     if first_off is not None:
@@ -182,7 +182,7 @@ def score_surface_response(
                 {
                     "name": cname or cdom,
                     "domain": cdom,
-                    "rank": _numbered_list_rank(raw_markdown, cpats),
+                    "explicit_list_rank": _numbered_list_rank(raw_markdown, cpats),
                     "_offset": coff,
                 }
             )
@@ -190,14 +190,19 @@ def score_surface_response(
 
     entity_offsets.sort(key=lambda pair: pair[1])
     order_map = {name: idx + 1 for idx, (name, _) in enumerate(entity_offsets)}
+    comp_count = len(competitors_mentioned)
 
-    brand_rank: int | None = None
+    mention_order: int | None = None
+    rank_display: str | None = None
     if brand_mentioned:
-        brand_rank = explicit_rank or order_map.get("__brand__", 1)
+        mention_order = order_map.get("__brand__", 1)
+        if explicit_list_rank is not None:
+            rank_display = f"List #{explicit_list_rank}"
+        elif comp_count > 0:
+            rank_display = f"Order {mention_order}/{comp_count + 1}"
 
     for cm in competitors_mentioned:
-        if cm["rank"] is None:
-            cm["rank"] = order_map.get(cm["name"], 1)
+        cm["mention_order"] = order_map.get(cm["name"], 1)
         cm.pop("_offset", None)
 
     categorized_citations: list[dict[str, Any]] = []
@@ -232,7 +237,11 @@ def score_surface_response(
 
     return {
         "brand_mentioned": brand_mentioned,
-        "brand_rank": brand_rank,
+        "brand_rank": explicit_list_rank,  # Only populated when explicitly ranked in a numbered list
+        "explicit_list_rank": explicit_list_rank,
+        "mention_order": mention_order,
+        "competitor_mention_count": comp_count,
+        "rank_display": rank_display,
         "brand_cited": owned_citation_count > 0,
         "owned_citation_count": owned_citation_count,
         "brand_organic_position": brand_organic_position,

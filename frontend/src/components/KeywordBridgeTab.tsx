@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Compass,
+  Info,
   Plus,
   Search,
   Upload,
@@ -61,7 +62,7 @@ export function KeywordBridgeTab({
             Search Console Queries &amp; Pages &harr; AI Surfaces &amp; SERP Signals
           </h3>
           <p className="text-xs text-slate-400 mt-0.5">
-            Connects GSC clicks, impressions, CTR deltas, and URLs to ChatGPT fan-out queries, Organic Top-10 rank, PAA, and Autocomplete.
+            Connects GSC clicks, impressions, CTR deltas, and impression-weighted positions to `web_search` fan-out queries, Organic Top-10 rank, PAA, and Autocomplete.
           </p>
         </div>
 
@@ -92,6 +93,24 @@ export function KeywordBridgeTab({
         </div>
       </div>
 
+      {/* Honest Data-Mode Banner when Native GSC ZIP or Single-Date CSV is loaded */}
+      {data.data_mode === "zip_aggregate_snapshot" && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-950/25 px-4 py-3 text-xs text-amber-200 flex items-start gap-2.5">
+          <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div>
+            <strong>Native GSC ZIP Snapshot Mode:</strong> `Queries.csv` and `Pages.csv` are loaded as separate aggregate snapshots (re-uploads replace prior snapshots cleanly). Query fan-out matching and Page URL citation joins work normally; for query&rarr;page attribution and period-over-period CTR cannibalization detection, sync via the live GSC API or upload a combined `date,query,page` CSV.
+          </div>
+        </div>
+      )}
+      {data.data_mode === "granular_single_period" && (
+        <div className="rounded-lg border border-sky-500/30 bg-sky-950/25 px-4 py-2.5 text-xs text-sky-200 flex items-center gap-2">
+          <Info className="w-4 h-4 text-sky-400 shrink-0" />
+          <span>
+            Single-period query+page CSV loaded. Upload multi-date rows or sync the 28-day GSC API to unlock period-over-period CTR cannibalization alerts.
+          </span>
+        </div>
+      )}
+
       {notice && (
         <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300">
           {notice}
@@ -102,10 +121,11 @@ export function KeywordBridgeTab({
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-x-auto">
         <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
           <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-            Search Console Queries + Live SERP Keyword Signals ({data.queries.length})
+            Search Console Queries + Live SERP Keyword Signals ({data.queries.length}
+            {data.total_queries > data.queries.length ? ` of ${data.total_queries}` : ""})
           </h4>
           <span className="text-[11px] text-slate-400">
-            Click any query row to view PAA questions, Autocomplete expansions &amp; SERP features
+            Positions are impression-weighted · Click any row for PAA, Autocomplete &amp; SERP features
           </span>
         </div>
 
@@ -116,7 +136,7 @@ export function KeywordBridgeTab({
               <th className="py-2.5 px-2 text-right">Clicks</th>
               <th className="py-2.5 px-2 text-right">Impr.</th>
               <th className="py-2.5 px-2 text-right">CTR (Δ)</th>
-              <th className="py-2.5 px-2 text-right">GSC Pos</th>
+              <th className="py-2.5 px-2 text-right">Wtd Pos</th>
               <th className="py-2.5 px-3 text-center">SERP Signals</th>
               <th className="py-2.5 px-3 text-center">AI Bridge</th>
               <th className="py-2.5 px-4 text-right">Actions</th>
@@ -126,7 +146,7 @@ export function KeywordBridgeTab({
             {data.queries.length === 0 ? (
               <tr>
                 <td colSpan={8} className="py-8 text-center text-slate-500">
-                  No Search Console rows yet. Upload a GSC CSV in Tab 3 or click Load Demo Project.
+                  No Search Console queries yet. Upload a GSC CSV in Tab 3 or click Load Demo Project.
                 </td>
               </tr>
             ) : (
@@ -151,9 +171,11 @@ export function KeywordBridgeTab({
                           )}
                           <span className="truncate">{q.query}</span>
                         </div>
-                        <div className="text-[11px] text-slate-500 truncate pl-5">
-                          {q.top_page}
-                        </div>
+                        {q.top_page && (
+                          <div className="text-[11px] text-slate-500 truncate pl-5">
+                            {q.top_page}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-2 text-right font-mono text-slate-200">
                         {q.clicks.toLocaleString()}
@@ -196,6 +218,8 @@ export function KeywordBridgeTab({
                                 {q.has_ai_overview
                                   ? q.aio_brand_cited
                                     ? "AIO Cited"
+                                    : q.aio_brand_mentioned
+                                    ? "AIO Mention (No Link)"
                                     : "AIO (Omitted)"
                                   : "No AIO"}
                               </span>
@@ -250,7 +274,7 @@ export function KeywordBridgeTab({
                     </tr>
 
                     {isExpanded && (
-                      <tr key={`${q.query}-expanded`} className="bg-slate-950/70">
+                      <tr className="bg-slate-950/70">
                         <td colSpan={8} className="px-6 py-4">
                           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
                             <div>
@@ -326,13 +350,12 @@ export function KeywordBridgeTab({
         </table>
       </div>
 
-      {/* 2. Landing Page URL Join + ChatGPT Search Fan-Out Grid */}
+      {/* 2. Landing Page URL Join + OpenAI web_search Fan-Out Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Canonical URL Convergence */}
         <div className="lg:col-span-7 rounded-xl border border-slate-800 bg-slate-900/70 overflow-x-auto">
           <div className="px-4 py-3 border-b border-slate-800">
             <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-              Page Bridge: GSC Landing Pages vs. AI Citations
+              Page Bridge: GSC Landing Pages vs. AI Citations ({data.pages.length})
             </h4>
           </div>
           <table className="w-full text-left border-collapse text-xs">
@@ -341,69 +364,78 @@ export function KeywordBridgeTab({
                 <th className="py-2.5 px-4">Landing Page &amp; Top Query</th>
                 <th className="py-2.5 px-2 text-right">Clicks</th>
                 <th className="py-2.5 px-2 text-right">Impr.</th>
-                <th className="py-2.5 px-2 text-right">Pos</th>
+                <th className="py-2.5 px-2 text-right">Wtd Pos</th>
                 <th className="py-2.5 px-4 text-center">Cited By AI Surfaces</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
-              {data.pages.map((pg: any) => (
-                <tr key={pg.canonical_url} className="hover:bg-slate-800/30">
-                  <td className="py-2.5 px-4 max-w-xs">
-                    <div className="font-mono text-slate-200 truncate text-[11px]">
-                      {pg.canonical_url}
-                    </div>
-                    <div className="text-[11px] text-slate-500 truncate">
-                      Top query: {pg.top_query}
-                    </div>
-                  </td>
-                  <td className="py-2.5 px-2 text-right font-mono text-slate-200">
-                    {pg.clicks.toLocaleString()}
-                  </td>
-                  <td className="py-2.5 px-2 text-right font-mono text-slate-400">
-                    {pg.impressions.toLocaleString()}
-                  </td>
-                  <td className="py-2.5 px-2 text-right font-mono text-slate-300">
-                    {pg.avg_position}
-                  </td>
-                  <td className="py-2.5 px-4 text-center">
-                    {pg.cited_in_surfaces.length > 0 ? (
-                      <div className="inline-flex flex-wrap justify-center gap-1">
-                        {pg.cited_in_surfaces.map((s: string) => (
-                          <span
-                            key={s}
-                            className="px-2 py-0.5 rounded text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                          >
-                            {s}
-                          </span>
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="px-2 py-0.5 rounded text-[10px] bg-slate-800 text-slate-500">
-                        0 AI Citations
-                      </span>
-                    )}
+              {data.pages.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-6 text-center text-slate-500">
+                    No page metrics available yet.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                data.pages.map((pg: any) => (
+                  <tr key={pg.canonical_url} className="hover:bg-slate-800/30">
+                    <td className="py-2.5 px-4 max-w-xs">
+                      <div className="font-mono text-slate-200 truncate text-[11px]">
+                        {pg.canonical_url}
+                      </div>
+                      {pg.top_query && (
+                        <div className="text-[11px] text-slate-500 truncate">
+                          Top query: {pg.top_query}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono text-slate-200">
+                      {pg.clicks.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono text-slate-400">
+                      {pg.impressions.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono text-slate-300">
+                      {pg.avg_position}
+                    </td>
+                    <td className="py-2.5 px-4 text-center">
+                      {pg.cited_in_surfaces.length > 0 ? (
+                        <div className="inline-flex flex-wrap justify-center gap-1">
+                          {pg.cited_in_surfaces.map((s: string) => (
+                            <span
+                              key={s}
+                              className="px-2 py-0.5 rounded text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                            >
+                              {s}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded text-[10px] bg-slate-800 text-slate-500">
+                          0 AI Citations
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
 
-        {/* Observed ChatGPT Fan-Out Queries */}
         <div className="lg:col-span-5 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
           <div>
             <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-              ChatGPT Hidden Search Fan-Out &rarr; GSC Match
+              OpenAI `web_search` Fan-Out &rarr; GSC Match
             </h4>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Exact web search queries emitted by OpenAI `web_search` mapped to your Search Console keywords
+              Exact web search queries emitted behind the scenes matched via exact, embedding cosine, or token overlap
             </p>
           </div>
 
           <div className="divide-y divide-slate-800/70 max-h-96 overflow-y-auto text-xs">
             {data.fanout_matches.length === 0 ? (
               <div className="py-6 text-slate-500 text-center">
-                No fan-out queries captured yet. Run a ChatGPT prompt check first.
+                No fan-out queries captured yet. Run an OpenAI Web Search prompt check first.
               </div>
             ) : (
               data.fanout_matches.map((fm: any, idx: number) => (
@@ -416,8 +448,8 @@ export function KeywordBridgeTab({
                   </div>
                   {fm.matched_gsc_query ? (
                     <div className="text-[11px] text-emerald-300">
-                      &rarr; Matched GSC: &ldquo;{fm.matched_gsc_query}&rdquo; ({fm.gsc_impressions} impr · Pos{" "}
-                      {fm.gsc_position})
+                      &rarr; Matched GSC ({fm.match_method}): &ldquo;{fm.matched_gsc_query}&rdquo; (
+                      {fm.gsc_impressions.toLocaleString()} impr · Pos {fm.gsc_position})
                     </div>
                   ) : (
                     <div className="text-[11px] text-amber-300/80">

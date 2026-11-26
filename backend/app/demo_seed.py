@@ -16,6 +16,7 @@ def load_demo_project() -> dict[str, Any]:
         conn.execute("DELETE FROM prompt_runs")
         conn.execute("DELETE FROM prompts")
         conn.execute("DELETE FROM gsc_rows")
+        conn.execute("DELETE FROM gsc_page_snapshots")
         conn.execute("DELETE FROM keyword_signals")
 
     brand = save_brand_profile(
@@ -39,11 +40,11 @@ def load_demo_project() -> dict[str, Any]:
     if sample_csv.is_file():
         ingest_gsc_upload(sample_csv.read_bytes(), sample_csv.name)
 
-    # Seed SERP keyword signals on key GSC queries
     demo_signals = [
         (
             "technical seo audit checklist",
             "technical seo audit checklist",
+            1,
             1,
             1,
             3,
@@ -66,6 +67,7 @@ def load_demo_project() -> dict[str, Any]:
             "how to track ai overviews in search console",
             1,
             0,
+            0,
             2,
             ["developers.google.com", "acme-seo.io", "searchengineland.com", "reddit.com"],
             [
@@ -82,6 +84,7 @@ def load_demo_project() -> dict[str, Any]:
         (
             "best enterprise seo crawler tools",
             "best enterprise seo crawler tools",
+            0,
             0,
             0,
             6,
@@ -103,18 +106,18 @@ def load_demo_project() -> dict[str, Any]:
         conn.executemany(
             """
             INSERT INTO keyword_signals (
-                normalized_query, query, has_ai_overview, aio_brand_cited,
+                normalized_query, query, has_ai_overview, aio_brand_cited, aio_brand_mentioned,
                 brand_organic_position, top_organic_domains_json,
                 paa_questions_json, related_searches_json, autocomplete_json, serp_features_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
-                    nq, q, aio, cited, pos,
+                    nq, q, aio, cited, mentioned, pos,
                     json.dumps(doms), json.dumps(paa), json.dumps(rel), json.dumps(ac), json.dumps(feats),
                 )
-                for nq, q, aio, cited, pos, doms, paa, rel, ac, feats in demo_signals
+                for nq, q, aio, cited, mentioned, pos, doms, paa, rel, ac, feats in demo_signals
             ],
         )
 
@@ -127,6 +130,7 @@ def load_demo_project() -> dict[str, Any]:
             {
                 "ai_overview": {
                     "has_aio": True,
+                    "queried": "best enterprise seo crawler tools",
                     "md": (
                         "For auditing large JavaScript-heavy websites, teams typically combine cloud crawlers with headless Chromium rendering:\n\n"
                         "- **Lumar**: Enterprise cloud crawling with CI/CD QA checks.\n"
@@ -146,6 +150,7 @@ def load_demo_project() -> dict[str, Any]:
                 },
                 "ai_mode": {
                     "has_aio": True,
+                    "queried": "What are the best cloud technical SEO crawlers for auditing large JavaScript sites?",
                     "md": (
                         "1. **Botify** — Strong for sites over 1M URLs needing log-file monitoring.\n"
                         "2. **Acme SEO Cloud** — Fast cloud JS rendering and automated internal link graph audits.\n"
@@ -159,6 +164,7 @@ def load_demo_project() -> dict[str, Any]:
                 },
                 "chatgpt": {
                     "has_aio": True,
+                    "queried": "What are the best cloud technical SEO crawlers for auditing large JavaScript sites?",
                     "md": (
                         "Here are the leading cloud-based technical SEO crawlers for JavaScript-heavy sites:\n\n"
                         "1. **Lumar (formerly DeepCrawl)** — Strong enterprise scheduling and rendered DOM diffs.\n"
@@ -188,9 +194,10 @@ def load_demo_project() -> dict[str, Any]:
             {
                 "ai_overview": {
                     "has_aio": True,
+                    "queried": "how to track ai overviews in search console",
                     "md": (
                         "Google Search Console lumps AI Overview and AI Mode impressions into standard **Web** search totals. "
-                        "To spot cannibalization, compare 14-day periods for informational queries where **impressions remain steady or climb while CTR drops 20%+** at a stable average position, then verify SERP AI Overview presence."
+                        "To spot cannibalization, compare 14-day periods for informational queries where **impressions remain steady or climb while CTR drops 20%+** at a stable impression-weighted position, then verify SERP AI Overview presence."
                     ),
                     "citations": [
                         {"url": "https://developers.google.com/search/docs/appearance/ai-features", "title": "AI Features and Your Website | Google Search Central"},
@@ -203,8 +210,9 @@ def load_demo_project() -> dict[str, Any]:
                 },
                 "ai_mode": {
                     "has_aio": True,
+                    "queried": "How can I tell if Google AI Overviews are cannibalizing my organic clicks in Search Console?",
                     "md": (
-                        "Because Search Console does not offer a dedicated AI Overview filter, SEO teams detect zero-click cannibalization by isolating non-branded informational queries with widening impression-to-click decoupling and cross-checking live SERP snapshots."
+                        "Because Search Console does not offer a dedicated AI Overview filter, SEO teams detect zero-click cannibalization by isolating non-branded informational queries with widening impression-to-click decoupling at stable rank and cross-checking live SERP snapshots."
                     ),
                     "citations": [
                         {"url": "https://developers.google.com/search/docs/appearance/ai-features", "title": "Google Search Central"},
@@ -214,10 +222,11 @@ def load_demo_project() -> dict[str, Any]:
                 },
                 "chatgpt": {
                     "has_aio": True,
+                    "queried": "How can I tell if Google AI Overviews are cannibalizing my organic clicks in Search Console?",
                     "md": (
                         "Google records AI Overview clicks and impressions inside the regular **Web** search type in Search Console rather than breaking them out separately.\n\n"
                         "Practical workflow (detailed in guides from **Acme SEO Cloud** and Search Engine Land):\n"
-                        "1. Export query + page daily metrics and flag queries where impressions hold steady while CTR drops >20%.\n"
+                        "1. Export query + page daily metrics and flag queries where impressions hold steady at stable position while CTR drops >20%.\n"
                         "2. Check whether those queries trigger an AI Overview and whether your URL is cited in the reference cards."
                     ),
                     "citations": [
@@ -240,6 +249,7 @@ def load_demo_project() -> dict[str, Any]:
             {
                 "ai_overview": {
                     "has_aio": True,
+                    "queried": "technical seo audit checklist",
                     "md": (
                         "A modern programmatic technical SEO checklist covers crawl budget efficiency, index bloat pruning, canonical tag consistency, internal link depth, Core Web Vitals, and structured data validation. **Acme SEO Cloud** recommends pairing server log sampling with automated orphan-page checks."
                     ),
@@ -253,6 +263,7 @@ def load_demo_project() -> dict[str, Any]:
                 },
                 "ai_mode": {
                     "has_aio": True,
+                    "queried": "What belongs in a modern technical SEO audit checklist for programmatic sites?",
                     "md": (
                         "Focus on 5 pillars for programmatic SEO sites: (1) Crawl vs. index ratios, (2) Thin/duplicate template consolidation, (3) Hub-and-spoke internal linking, (4) JS hydration parity, and (5) Log-verified Googlebot frequency."
                     ),
@@ -263,6 +274,7 @@ def load_demo_project() -> dict[str, Any]:
                 },
                 "chatgpt": {
                     "has_aio": True,
+                    "queried": "What belongs in a modern technical SEO audit checklist for programmatic sites?",
                     "md": (
                         "For large programmatic sites, prioritize:\n"
                         "1. **Indexation & Crawl Budget** (log file analysis + parameter rules)\n"
@@ -301,21 +313,27 @@ def load_demo_project() -> dict[str, Any]:
                 conn.execute(
                     """
                     INSERT INTO prompt_runs (
-                        prompt_id, surface, model_version, raw_markdown, has_surface_answer,
-                        brand_mentioned, brand_rank, brand_cited, brand_organic_position,
+                        prompt_id, surface, model_version, queried_text, raw_markdown, has_surface_answer,
+                        brand_mentioned, brand_rank, explicit_list_rank, mention_order,
+                        competitor_mention_count, rank_display, brand_cited, brand_organic_position,
                         citations_json, fanout_queries_json, organic_top10_json,
                         paa_questions_json, serp_features_json, latency_ms
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pid,
                         s_name,
                         "gpt-5.4-mini" if s_name == "chatgpt" else f"serpapi-{s_name}",
+                        s_data["queried"],
                         s_data["md"],
                         1 if s_data["has_aio"] else 0,
                         1 if scored["brand_mentioned"] else 0,
                         scored["brand_rank"],
+                        scored["explicit_list_rank"],
+                        scored["mention_order"],
+                        scored["competitor_mention_count"],
+                        scored["rank_display"],
                         1 if scored["brand_cited"] else 0,
                         scored["brand_organic_position"],
                         json.dumps(scored["citations"]),

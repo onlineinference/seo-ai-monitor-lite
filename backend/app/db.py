@@ -39,10 +39,15 @@ CREATE TABLE IF NOT EXISTS prompt_runs (
     prompt_id INTEGER NOT NULL REFERENCES prompts(id) ON DELETE CASCADE,
     surface TEXT NOT NULL, -- 'ai_overview' | 'ai_mode' | 'chatgpt'
     model_version TEXT NOT NULL DEFAULT '',
+    queried_text TEXT NOT NULL DEFAULT '',
     raw_markdown TEXT NOT NULL DEFAULT '',
     has_surface_answer INTEGER NOT NULL DEFAULT 1,
     brand_mentioned INTEGER NOT NULL DEFAULT 0,
     brand_rank INTEGER,
+    explicit_list_rank INTEGER,
+    mention_order INTEGER,
+    competitor_mention_count INTEGER NOT NULL DEFAULT 0,
+    rank_display TEXT,
     brand_cited INTEGER NOT NULL DEFAULT 0,
     brand_organic_position INTEGER,
     citations_json TEXT NOT NULL DEFAULT '[]',
@@ -67,24 +72,41 @@ CREATE TABLE IF NOT EXISTS gsc_rows (
     impressions INTEGER NOT NULL DEFAULT 0,
     ctr REAL NOT NULL DEFAULT 0.0,
     position REAL NOT NULL DEFAULT 0.0,
-    query_embedding_json TEXT,
+    source_mode TEXT NOT NULL DEFAULT 'granular', -- 'granular' | 'zip_snapshot'
     PRIMARY KEY (date, query, page_url)
 );
 
 CREATE INDEX IF NOT EXISTS idx_gsc_norm_query ON gsc_rows(normalized_query);
 CREATE INDEX IF NOT EXISTS idx_gsc_canon_url ON gsc_rows(canonical_url);
 
+CREATE TABLE IF NOT EXISTS gsc_page_snapshots (
+    canonical_url TEXT PRIMARY KEY,
+    page_url TEXT NOT NULL,
+    clicks INTEGER NOT NULL DEFAULT 0,
+    impressions INTEGER NOT NULL DEFAULT 0,
+    ctr REAL NOT NULL DEFAULT 0.0,
+    position REAL NOT NULL DEFAULT 0.0,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS keyword_signals (
     normalized_query TEXT PRIMARY KEY,
     query TEXT NOT NULL,
     has_ai_overview INTEGER,
     aio_brand_cited INTEGER,
+    aio_brand_mentioned INTEGER,
     brand_organic_position INTEGER,
     top_organic_domains_json TEXT NOT NULL DEFAULT '[]',
     paa_questions_json TEXT NOT NULL DEFAULT '[]',
     related_searches_json TEXT NOT NULL DEFAULT '[]',
     autocomplete_json TEXT NOT NULL DEFAULT '[]',
     serp_features_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS text_embeddings (
+    normalized_text TEXT PRIMARY KEY,
+    vector_blob BLOB NOT NULL,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 """
@@ -96,9 +118,27 @@ def get_db_path() -> str:
     return str(path)
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, col: str, ddl: str) -> None:
+    existing = {
+        str(r["name"])
+        for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    if col not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
 def init_db() -> None:
     with get_conn() as conn:
         conn.executescript(SCHEMA_SQL)
+        # Non-destructive migrations for existing SQLite databases
+        _ensure_column(conn, "prompt_runs", "queried_text", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "prompt_runs", "explicit_list_rank", "INTEGER")
+        _ensure_column(conn, "prompt_runs", "mention_order", "INTEGER")
+        _ensure_column(conn, "prompt_runs", "competitor_mention_count", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "prompt_runs", "rank_display", "TEXT")
+        _ensure_column(conn, "gsc_rows", "source_mode", "TEXT NOT NULL DEFAULT 'granular'")
+        _ensure_column(conn, "keyword_signals", "aio_brand_mentioned", "INTEGER")
+
         cur = conn.execute("SELECT COUNT(*) AS cnt FROM brand_profile")
         if cur.fetchone()["cnt"] == 0:
             conn.execute(

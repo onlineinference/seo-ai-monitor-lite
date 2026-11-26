@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,9 @@ from dotenv import dotenv_values
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_SQLITE_PATH = "./data/monitor.db"
+
+_QUERY_KEY_RE = re.compile(r"(?i)([?&](?:api_key|key|token|access_token|password)=)([^&\s\"')]+)")
+_BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]+")
 
 
 def _find_dotenv() -> Path | None:
@@ -30,16 +34,22 @@ class Settings(BaseSettings):
     serpapi_key: str = ""
     openai_model: str = "gpt-5.4-mini"
 
-    # Optional cloud passcode (protects UI + /api/* + /api/cron/run when set)
+    # Cloud passcode (required automatically when running in Railway/Fly/Render/Cloud Run)
     app_password: str = ""
+    allow_unauthenticated_cloud: bool = False
 
     # Optional live Google Search Console API credentials
     google_application_credentials: str = ""
     google_service_account_json: str = ""
 
-    # Storage (auto-detects Railway attached volume via RAILWAY_VOLUME_MOUNT_PATH)
+    # Cloud & storage detection
     sqlite_path: str = DEFAULT_SQLITE_PATH
     railway_volume_mount_path: str = ""
+    railway_environment: str = ""
+    railway_project_id: str = ""
+    fly_app_name: str = ""
+    render: str = ""
+    k_service: str = ""
     cors_origins: str = "http://localhost:5173"
 
     def resolved_sqlite_path(self) -> Path:
@@ -59,6 +69,27 @@ class Settings(BaseSettings):
     @property
     def using_persistent_volume(self) -> bool:
         return bool(self.railway_volume_mount_path.strip()) or self.sqlite_path.startswith("/data")
+
+    @property
+    def is_cloud_environment(self) -> bool:
+        return any(
+            bool(v.strip())
+            for v in (
+                self.railway_environment,
+                self.railway_project_id,
+                self.fly_app_name,
+                self.render,
+                self.k_service,
+            )
+        )
+
+    @property
+    def cloud_missing_password(self) -> bool:
+        return (
+            self.is_cloud_environment
+            and not self.allow_unauthenticated_cloud
+            and not self.app_password.strip()
+        )
 
     def get_google_service_account_info(self) -> dict[str, Any] | None:
         raw = self.google_service_account_json.strip()
@@ -89,3 +120,18 @@ def get_settings() -> Settings:
     for k, v in os.environ.items():
         merged[k.lower()] = v
     return Settings(**merged)
+
+
+def redact_secrets(raw: Any) -> str:
+    """Scrubs API keys, passcodes, query-string tokens, and Bearer secrets from error messages."""
+    text = str(raw or "")
+    if not text:
+        return ""
+    s = get_settings()
+    for secret in (s.serpapi_key, s.openai_api_key, s.app_password):
+        val = (secret or "").strip()
+        if len(val) >= 4 and val in text:
+            text = text.replace(val, "[REDACTED]")
+    text = _QUERY_KEY_RE.sub(r"\1[REDACTED]", text)
+    text = _BEARER_RE.sub(r"\1[REDACTED]", text)
+    return text

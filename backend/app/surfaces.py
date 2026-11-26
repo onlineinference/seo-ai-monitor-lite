@@ -9,12 +9,34 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 from openai import AsyncOpenAI
 
-from app.config import get_settings
+from app.config import get_settings, redact_secrets
 from app.db import get_brand_profile, get_conn
 from app.scorer import canonicalize_url, extract_domain, score_surface_response
 
 SERPAPI_ENDPOINT = "https://serpapi.com/search.json"
 GOOGLE_SUGGEST_ENDPOINT = "https://suggestqueries.google.com/complete/search"
+
+
+async def _serpapi_get_json(client: httpx.AsyncClient, params: dict[str, Any]) -> dict[str, Any]:
+    """Executes a SerpApi request and ensures api_key never leaks in raised exceptions."""
+    engine = params.get("engine", "google")
+    try:
+        resp = await client.get(SERPAPI_ENDPOINT, params=params)
+        if resp.status_code >= 400:
+            body_err = ""
+            try:
+                body_err = str(resp.json().get("error") or "")[:200]
+            except Exception:
+                body_err = resp.text[:200]
+            raise RuntimeError(
+                redact_secrets(
+                    f"SerpApi ({engine}) returned HTTP {resp.status_code}"
+                    + (f": {body_err}" if body_err else "")
+                )
+            )
+        return resp.json()
+    except httpx.HTTPError as exc:
+        raise RuntimeError(redact_secrets(f"SerpApi ({engine}) request failed: {exc}")) from None
 
 
 async def resolve_google_redirect_url(client: httpx.AsyncClient, raw_url: str) -> str:
@@ -128,9 +150,9 @@ async def fetch_serp_snapshot(query: str, brand: dict[str, Any] | None = None) -
 
     b = brand or get_brand_profile()
     async with httpx.AsyncClient(timeout=32.0) as client:
-        resp = await client.get(
-            SERPAPI_ENDPOINT,
-            params={
+        data = await _serpapi_get_json(
+            client,
+            {
                 "engine": "google",
                 "q": query,
                 "location": b.get("location", "United States"),
@@ -139,22 +161,21 @@ async def fetch_serp_snapshot(query: str, brand: dict[str, Any] | None = None) -
                 "api_key": settings.serpapi_key,
             },
         )
-        resp.raise_for_status()
-        data = resp.json()
 
         aio = data.get("ai_overview") or {}
         if aio.get("page_token") and not aio.get("text_blocks"):
-            aio_resp = await client.get(
-                SERPAPI_ENDPOINT,
-                params={
-                    "engine": "google_ai_overview",
-                    "page_token": aio["page_token"],
-                    "api_key": settings.serpapi_key,
-                },
-            )
-            if aio_resp.status_code == 200:
-                aio_full = aio_resp.json()
+            try:
+                aio_full = await _serpapi_get_json(
+                    client,
+                    {
+                        "engine": "google_ai_overview",
+                        "page_token": aio["page_token"],
+                        "api_key": settings.serpapi_key,
+                    },
+                )
                 aio = aio_full.get("ai_overview") or aio_full
+            except Exception:
+                pass
 
     aio_markdown = aio.get("reconstructed_markdown") or _render_serp_text_blocks(
         aio.get("text_blocks") or []
@@ -221,7 +242,11 @@ async def fetch_autocomplete_suggestions(
             if resp.status_code == 200:
                 payload = resp.json()
                 if isinstance(payload, list) and len(payload) >= 2 and isinstance(payload[1], list):
-                    return [str(s).strip() for s in payload[1] if str(s).strip() and str(s).strip().lower() != q.lower()][:8]
+                    return [
+                        str(s).strip()
+                        for s in payload[1]
+                        if str(s).strip() and str(s).strip().lower() != q.lower()
+                    ][:8]
     except Exception:
         pass
 
@@ -229,9 +254,9 @@ async def fetch_autocomplete_suggestions(
     if settings.serpapi_key:
         try:
             async with httpx.AsyncClient(timeout=12.0) as client:
-                resp = await client.get(
-                    SERPAPI_ENDPOINT,
-                    params={
+                data = await _serpapi_get_json(
+                    client,
+                    {
                         "engine": "google_autocomplete",
                         "q": q,
                         "gl": gl,
@@ -239,16 +264,85 @@ async def fetch_autocomplete_suggestions(
                         "api_key": settings.serpapi_key,
                     },
                 )
-                if resp.status_code == 200:
-                    suggestions = resp.json().get("suggestions") or []
-                    return [
-                        str(s.get("value")).strip()
-                        for s in suggestions
-                        if s.get("value") and str(s.get("value")).strip().lower() != q.lower()
-                    ][:8]
+                suggestions = data.get("suggestions") or []
+                return [
+                    str(s.get("value")).strip()
+                    for s in suggestions
+                    if s.get("value") and str(s.get("value")).strip().lower() != q.lower()
+                ][:8]
         except Exception:
             pass
     return []
+
+
+def _upsert_keyword_signal_from_serp(
+    query: str,
+    snap: dict[str, Any],
+    scored: dict[str, Any],
+    autocomplete: list[str] | None = None,
+) -> dict[str, Any]:
+    norm_q = query.strip().lower()
+    has_aio = 1 if snap["has_ai_overview"] else 0
+    # Strict citation check: aio_brand_cited ONLY true when an owned URL is in aio_citations
+    aio_cited = 1 if (snap["has_ai_overview"] and scored["brand_cited"]) else 0
+    aio_mentioned = 1 if (snap["has_ai_overview"] and scored["brand_mentioned"]) else 0
+    org_pos = scored["brand_organic_position"]
+    top_domains = [o["domain"] for o in snap["organic_top10"][:5]]
+    paa = snap["paa_questions"]
+    rel = snap["related_searches"]
+    feats = snap["serp_features"]
+    ac_list = autocomplete if autocomplete is not None else []
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO keyword_signals (
+                normalized_query, query, has_ai_overview, aio_brand_cited, aio_brand_mentioned,
+                brand_organic_position, top_organic_domains_json,
+                paa_questions_json, related_searches_json, autocomplete_json,
+                serp_features_json, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(normalized_query) DO UPDATE SET
+                query = excluded.query,
+                has_ai_overview = excluded.has_ai_overview,
+                aio_brand_cited = excluded.aio_brand_cited,
+                aio_brand_mentioned = excluded.aio_brand_mentioned,
+                brand_organic_position = excluded.brand_organic_position,
+                top_organic_domains_json = excluded.top_organic_domains_json,
+                paa_questions_json = excluded.paa_questions_json,
+                related_searches_json = excluded.related_searches_json,
+                autocomplete_json = CASE WHEN excluded.autocomplete_json != '[]' THEN excluded.autocomplete_json ELSE keyword_signals.autocomplete_json END,
+                serp_features_json = excluded.serp_features_json,
+                updated_at = datetime('now')
+            """,
+            (
+                norm_q,
+                query.strip(),
+                has_aio,
+                aio_cited,
+                aio_mentioned,
+                org_pos,
+                json.dumps(top_domains),
+                json.dumps(paa),
+                json.dumps(rel),
+                json.dumps(ac_list),
+                json.dumps(feats),
+            ),
+        )
+
+    return {
+        "query": query.strip(),
+        "has_ai_overview": bool(has_aio),
+        "aio_brand_cited": bool(aio_cited),
+        "aio_brand_mentioned": bool(aio_mentioned),
+        "brand_organic_position": org_pos,
+        "top_organic_domains": top_domains,
+        "paa_questions": paa,
+        "related_searches": rel,
+        "autocomplete": ac_list,
+        "serp_features": feats,
+    }
 
 
 async def enrich_query_serp_signals(query: str) -> dict[str, Any]:
@@ -268,81 +362,52 @@ async def enrich_query_serp_signals(query: str) -> dict[str, Any]:
             organic_top10=snap["organic_top10"],
             brand=brand,
         )
-        has_aio = 1 if snap["has_ai_overview"] else 0
-        aio_cited = 1 if (snap["has_ai_overview"] and (scored["brand_cited"] or scored["brand_mentioned"])) else 0
-        org_pos = scored["brand_organic_position"]
-        top_domains = [o["domain"] for o in snap["organic_top10"][:5]]
-        paa = snap["paa_questions"]
-        rel = snap["related_searches"]
-        feats = snap["serp_features"]
-    else:
-        # Autocomplete-only enrichment when SERPAPI_KEY is absent
-        has_aio = None
-        aio_cited = None
-        org_pos = None
-        top_domains = []
-        paa = []
-        rel = []
-        feats = []
+        return _upsert_keyword_signal_from_serp(query, snap, scored, autocomplete)
 
     with get_conn() as conn:
         conn.execute(
             """
             INSERT INTO keyword_signals (
-                normalized_query, query, has_ai_overview, aio_brand_cited,
-                brand_organic_position, top_organic_domains_json,
-                paa_questions_json, related_searches_json, autocomplete_json,
-                serp_features_json, updated_at
+                normalized_query, query, autocomplete_json, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            VALUES (?, ?, ?, datetime('now'))
             ON CONFLICT(normalized_query) DO UPDATE SET
-                query = excluded.query,
-                has_ai_overview = COALESCE(excluded.has_ai_overview, keyword_signals.has_ai_overview),
-                aio_brand_cited = COALESCE(excluded.aio_brand_cited, keyword_signals.aio_brand_cited),
-                brand_organic_position = COALESCE(excluded.brand_organic_position, keyword_signals.brand_organic_position),
-                top_organic_domains_json = CASE WHEN excluded.top_organic_domains_json != '[]' THEN excluded.top_organic_domains_json ELSE keyword_signals.top_organic_domains_json END,
-                paa_questions_json = CASE WHEN excluded.paa_questions_json != '[]' THEN excluded.paa_questions_json ELSE keyword_signals.paa_questions_json END,
-                related_searches_json = CASE WHEN excluded.related_searches_json != '[]' THEN excluded.related_searches_json ELSE keyword_signals.related_searches_json END,
                 autocomplete_json = CASE WHEN excluded.autocomplete_json != '[]' THEN excluded.autocomplete_json ELSE keyword_signals.autocomplete_json END,
-                serp_features_json = CASE WHEN excluded.serp_features_json != '[]' THEN excluded.serp_features_json ELSE keyword_signals.serp_features_json END,
                 updated_at = datetime('now')
             """,
-            (
-                norm_q,
-                query.strip(),
-                has_aio,
-                aio_cited,
-                org_pos,
-                json.dumps(top_domains),
-                json.dumps(paa),
-                json.dumps(rel),
-                json.dumps(autocomplete),
-                json.dumps(feats),
-            ),
+            (norm_q, query.strip(), json.dumps(autocomplete)),
         )
 
     return {
         "query": query.strip(),
-        "has_ai_overview": bool(has_aio) if has_aio is not None else None,
-        "aio_brand_cited": bool(aio_cited) if aio_cited is not None else None,
-        "brand_organic_position": org_pos,
-        "top_organic_domains": top_domains,
-        "paa_questions": paa,
-        "related_searches": rel,
+        "has_ai_overview": None,
+        "aio_brand_cited": None,
+        "aio_brand_mentioned": None,
+        "brand_organic_position": None,
+        "top_organic_domains": [],
+        "paa_questions": [],
+        "related_searches": [],
         "autocomplete": autocomplete,
-        "serp_features": feats,
+        "serp_features": [],
     }
 
 
-async def run_ai_overview_surface(prompt_text: str, brand: dict[str, Any]) -> dict[str, Any]:
+async def run_ai_overview_surface(
+    prompt_text: str,
+    brand: dict[str, Any],
+    *,
+    seed_query: str = "",
+) -> dict[str, Any]:
+    """Queries Google SERP using seed_query when set (realistic keyword SERP + AIO), else prompt_text."""
+    serp_query = seed_query.strip() or prompt_text.strip()
     t0 = time.perf_counter()
-    snap = await fetch_serp_snapshot(prompt_text, brand)
+    snap = await fetch_serp_snapshot(serp_query, brand)
     latency_ms = int((time.perf_counter() - t0) * 1000)
 
     markdown = (
         snap["aio_markdown"]
         if snap["has_ai_overview"]
-        else "_No Google AI Overview triggered for this query._"
+        else f"_No Google AI Overview triggered for SERP query \"{serp_query}\"._"
     )
     scored = score_surface_response(
         raw_markdown=snap["aio_markdown"],
@@ -350,14 +415,20 @@ async def run_ai_overview_surface(prompt_text: str, brand: dict[str, Any]) -> di
         organic_top10=snap["organic_top10"],
         brand=brand,
     )
+    _upsert_keyword_signal_from_serp(serp_query, snap, scored)
 
     return {
         "surface": "ai_overview",
         "model_version": "serpapi-google-aio",
+        "queried_text": serp_query,
         "raw_markdown": markdown,
         "has_surface_answer": snap["has_ai_overview"],
         "brand_mentioned": scored["brand_mentioned"] if snap["has_ai_overview"] else False,
         "brand_rank": scored["brand_rank"] if snap["has_ai_overview"] else None,
+        "explicit_list_rank": scored["explicit_list_rank"] if snap["has_ai_overview"] else None,
+        "mention_order": scored["mention_order"] if snap["has_ai_overview"] else None,
+        "competitor_mention_count": scored["competitor_mention_count"] if snap["has_ai_overview"] else 0,
+        "rank_display": scored["rank_display"] if snap["has_ai_overview"] else None,
         "brand_cited": scored["brand_cited"] if snap["has_ai_overview"] else False,
         "brand_organic_position": scored["brand_organic_position"],
         "citations": scored["citations"],
@@ -369,16 +440,21 @@ async def run_ai_overview_surface(prompt_text: str, brand: dict[str, Any]) -> di
     }
 
 
-async def run_ai_mode_surface(prompt_text: str, brand: dict[str, Any]) -> dict[str, Any]:
+async def run_ai_mode_surface(
+    prompt_text: str,
+    brand: dict[str, Any],
+    *,
+    seed_query: str = "",  # noqa: ARG001
+) -> dict[str, Any]:
     settings = get_settings()
     if not settings.serpapi_key:
         raise RuntimeError("SERPAPI_KEY is not set in .env")
 
     t0 = time.perf_counter()
     async with httpx.AsyncClient(timeout=35.0) as client:
-        resp = await client.get(
-            SERPAPI_ENDPOINT,
-            params={
+        data = await _serpapi_get_json(
+            client,
+            {
                 "engine": "google_ai_mode",
                 "q": prompt_text,
                 "location": brand.get("location", "United States"),
@@ -387,8 +463,6 @@ async def run_ai_mode_surface(prompt_text: str, brand: dict[str, Any]) -> dict[s
                 "api_key": settings.serpapi_key,
             },
         )
-        resp.raise_for_status()
-        data = resp.json()
 
     markdown = data.get("reconstructed_markdown") or _render_serp_text_blocks(
         data.get("text_blocks") or []
@@ -406,10 +480,15 @@ async def run_ai_mode_surface(prompt_text: str, brand: dict[str, Any]) -> dict[s
     return {
         "surface": "ai_mode",
         "model_version": "serpapi-google-ai-mode",
+        "queried_text": prompt_text,
         "raw_markdown": markdown or "_Empty Google AI Mode response._",
         "has_surface_answer": bool(markdown),
         "brand_mentioned": scored["brand_mentioned"],
         "brand_rank": scored["brand_rank"],
+        "explicit_list_rank": scored["explicit_list_rank"],
+        "mention_order": scored["mention_order"],
+        "competitor_mention_count": scored["competitor_mention_count"],
+        "rank_display": scored["rank_display"],
         "brand_cited": scored["brand_cited"],
         "brand_organic_position": None,
         "citations": scored["citations"],
@@ -421,7 +500,12 @@ async def run_ai_mode_surface(prompt_text: str, brand: dict[str, Any]) -> dict[s
     }
 
 
-async def run_chatgpt_surface(prompt_text: str, brand: dict[str, Any]) -> dict[str, Any]:
+async def run_chatgpt_surface(
+    prompt_text: str,
+    brand: dict[str, Any],
+    *,
+    seed_query: str = "",  # noqa: ARG001
+) -> dict[str, Any]:
     settings = get_settings()
     if not settings.openai_api_key:
         raise RuntimeError("OPENAI_API_KEY is not set in .env")
@@ -444,7 +528,10 @@ async def run_chatgpt_surface(prompt_text: str, brand: dict[str, Any]) -> dict[s
         kwargs["reasoning"] = {"effort": "low"}
 
     t0 = time.perf_counter()
-    response = await client.responses.create(**kwargs)
+    try:
+        response = await client.responses.create(**kwargs)
+    except Exception as exc:
+        raise RuntimeError(redact_secrets(f"OpenAI web_search failed: {exc}")) from None
     latency_ms = int((time.perf_counter() - t0) * 1000)
 
     raw_markdown = getattr(response, "output_text", "") or ""
@@ -499,10 +586,15 @@ async def run_chatgpt_surface(prompt_text: str, brand: dict[str, Any]) -> dict[s
     return {
         "surface": "chatgpt",
         "model_version": str(getattr(response, "model", model) or model),
+        "queried_text": prompt_text,
         "raw_markdown": raw_markdown,
         "has_surface_answer": bool(raw_markdown.strip()),
         "brand_mentioned": scored["brand_mentioned"],
         "brand_rank": scored["brand_rank"],
+        "explicit_list_rank": scored["explicit_list_rank"],
+        "mention_order": scored["mention_order"],
+        "competitor_mention_count": scored["competitor_mention_count"],
+        "rank_display": scored["rank_display"],
         "brand_cited": scored["brand_cited"],
         "brand_organic_position": None,
         "citations": scored["citations"],
@@ -541,43 +633,49 @@ async def run_and_save_prompt_surfaces(
     if not prow:
         raise ValueError(f"Prompt {prompt_id} not found")
 
-    chosen = surfaces or available_surfaces()
+    chosen = [s for s in (surfaces or available_surfaces()) if s in SURFACE_RUNNERS]
     if not chosen:
         raise ValueError("No API keys configured yet. Add OPENAI_API_KEY and/or SERPAPI_KEY to .env.")
 
     prompt_text = str(prow["prompt_text"])
+    seed_query = str(prow["seed_query"] or "")
     tasks = [
-        SURFACE_RUNNERS[s](prompt_text, brand)
+        SURFACE_RUNNERS[s](prompt_text, brand, seed_query=seed_query)
         for s in chosen
-        if s in SURFACE_RUNNERS
     ]
     raw_results = await asyncio.gather(*tasks, return_exceptions=True)
 
     saved: list[dict[str, Any]] = []
     errors: list[str] = []
     with get_conn() as conn:
-        for surface_name, res in zip([s for s in chosen if s in SURFACE_RUNNERS], raw_results):
+        for surface_name, res in zip(chosen, raw_results):
             if isinstance(res, Exception):
-                errors.append(f"{surface_name}: {res}")
+                errors.append(redact_secrets(f"{surface_name}: {res}"))
                 continue
             cur = conn.execute(
                 """
                 INSERT INTO prompt_runs (
-                    prompt_id, surface, model_version, raw_markdown, has_surface_answer,
-                    brand_mentioned, brand_rank, brand_cited, brand_organic_position,
+                    prompt_id, surface, model_version, queried_text, raw_markdown, has_surface_answer,
+                    brand_mentioned, brand_rank, explicit_list_rank, mention_order,
+                    competitor_mention_count, rank_display, brand_cited, brand_organic_position,
                     citations_json, fanout_queries_json, organic_top10_json,
                     paa_questions_json, serp_features_json, latency_ms
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     prompt_id,
                     res["surface"],
                     res["model_version"],
+                    res["queried_text"],
                     res["raw_markdown"],
                     1 if res["has_surface_answer"] else 0,
                     1 if res["brand_mentioned"] else 0,
                     res["brand_rank"],
+                    res["explicit_list_rank"],
+                    res["mention_order"],
+                    res["competitor_mention_count"],
+                    res["rank_display"],
                     1 if res["brand_cited"] else 0,
                     res["brand_organic_position"],
                     json.dumps(res["citations"]),

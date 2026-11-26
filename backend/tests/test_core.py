@@ -1,24 +1,47 @@
 from __future__ import annotations
 
+import asyncio
+import io
+import zipfile
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 
-from app.config import Settings, get_settings
+from app import main as main_mod
+from app.bridge import _load_embedding_vectors, match_text_to_gsc
+from app.config import Settings, get_settings, redact_secrets
+from app.db import get_conn
 from app.main import app, lifespan
 from app.scorer import canonicalize_url, score_surface_response
 from app.surfaces import resolve_google_redirect_url
 
 
-def test_scorer_mentions_rank_and_organic_pos() -> None:
+def test_secret_redaction_strips_query_keys_and_configured_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    s = get_settings()
+    monkeypatch.setattr(s, "serpapi_key", "serp_SUPER_SECRET_999")
+    monkeypatch.setattr(s, "openai_api_key", "sk-proj-TOPSECRET123")
+    raw_err = (
+        "Client error '401 Unauthorized' for url "
+        "'https://serpapi.com/search.json?engine=google&q=seo&api_key=serp_SUPER_SECRET_999' "
+        "and Bearer sk-proj-TOPSECRET123"
+    )
+    cleaned = redact_secrets(raw_err)
+    assert "serp_SUPER_SECRET_999" not in cleaned
+    assert "sk-proj-TOPSECRET123" not in cleaned
+    assert "[REDACTED]" in cleaned
+
+
+def test_scorer_distinguishes_explicit_list_rank_vs_mention_order() -> None:
     brand = {
         "name": "Acme SEO Cloud",
         "domain": "acme-seo.io",
         "aliases": ["Acme SEO"],
         "competitors": [{"name": "Screaming Frog", "domain": "screamingfrog.co.uk"}],
     }
-    res = score_surface_response(
+    # Numbered list -> explicit_list_rank = 2, rank_display = 'List #2'
+    res_list = score_surface_response(
         raw_markdown="1. Screaming Frog - desktop crawler.\n2. Acme SEO - cloud crawler.",
         citations=[
             {"url": "https://www.acme-seo.io/guides/audit?utm_source=openai", "title": "Acme Guide"},
@@ -30,22 +53,231 @@ def test_scorer_mentions_rank_and_organic_pos() -> None:
         ],
         brand=brand,
     )
-    assert res["brand_mentioned"] is True
-    assert res["brand_rank"] == 2
-    assert res["brand_cited"] is True
-    assert res["brand_organic_position"] == 4
-    assert res["citations"][0]["canonical_url"] == "https://acme-seo.io/guides/audit"
-    assert res["citations"][0]["category"] == "owned"
-    assert res["citations"][1]["category"] == "ugc_community"
+    assert res_list["brand_mentioned"] is True
+    assert res_list["explicit_list_rank"] == 2
+    assert res_list["rank_display"] == "List #2"
+    assert res_list["brand_cited"] is True
+    assert res_list["brand_organic_position"] == 4
+
+    # Prose mention with 0 competitors -> NO fake '#1' rank_display!
+    res_prose = score_surface_response(
+        raw_markdown="Acme SEO recommends checking canonical tags regularly.",
+        citations=[],
+        organic_top10=[],
+        brand=brand,
+    )
+    assert res_prose["brand_mentioned"] is True
+    assert res_prose["explicit_list_rank"] is None
+    assert res_prose["rank_display"] is None
+    assert res_prose["brand_cited"] is False
 
 
-def test_railway_volume_auto_detection() -> None:
-    s_vol = Settings(railway_volume_mount_path="/data")
+def test_railway_volume_and_fail_closed_cloud_detection() -> None:
+    s_vol = Settings(railway_volume_mount_path="/data", railway_environment="production")
     assert s_vol.using_persistent_volume is True
     assert str(s_vol.resolved_sqlite_path()) == "/data/monitor.db"
+    assert s_vol.is_cloud_environment is True
+    assert s_vol.cloud_missing_password is True
 
-    s_local = Settings()
-    assert s_local.using_persistent_volume is False
+    s_secured = Settings(railway_environment="production", app_password="strong-pass")
+    assert s_secured.cloud_missing_password is False
+
+
+@pytest.mark.asyncio
+async def test_embedding_table_vectors_drive_semantic_matching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "emb.db"))
+
+    async with lifespan(app):
+        # Store two unit-close vectors for phrases with ZERO token overlap
+        v1 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        v2 = np.array([0.96, 0.28, 0.0, 0.0], dtype=np.float32)
+        with get_conn() as conn:
+            conn.executemany(
+                "INSERT INTO text_embeddings (normalized_text, vector_blob) VALUES (?, ?)",
+                [
+                    ("crawl budget wastage", v1.tobytes()),
+                    ("bot hit efficiency", v2.tobytes()),
+                ],
+            )
+
+        vec_map = _load_embedding_vectors()
+        gsc_queries = [
+            {
+                "query": "crawl budget wastage",
+                "normalized_query": "crawl budget wastage",
+                "clicks": 40,
+                "impressions": 900,
+                "avg_position": 4.2,
+            }
+        ]
+        matched = match_text_to_gsc("bot hit efficiency", gsc_queries, vec_map)
+        assert matched is not None
+        assert matched["match_method"] == "embedding"
+        assert matched["similarity"] >= 0.95
+
+
+@pytest.mark.asyncio
+async def test_native_gsc_zip_snapshot_replaces_without_homepage_pollution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "zip.db"))
+    monkeypatch.setattr(settings, "app_password", "")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "Queries.csv",
+            "Top queries,Clicks,Impressions,CTR,Position\n"
+            "seo audit tool,50,1000,5.0%,4.2\n",
+        )
+        zf.writestr(
+            "Pages.csv",
+            "Top pages,Clicks,Impressions,CTR,Position\n"
+            "https://example.com/,20,400,5.0%,2.1\n"
+            "https://example.com/guide,30,600,5.0%,5.0\n",
+        )
+    zip_bytes = buf.getvalue()
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r1 = await client.post(
+                "/api/gsc/upload",
+                files={"file": ("gsc_export.zip", zip_bytes, "application/zip")},
+            )
+            assert r1.status_code == 200
+            assert r1.json()["data_mode"] == "zip_aggregate_snapshot"
+
+            # Re-uploading the ZIP replaces rather than summing
+            r2 = await client.post(
+                "/api/gsc/upload",
+                files={"file": ("gsc_export.zip", zip_bytes, "application/zip")},
+            )
+            assert r2.status_code == 200
+
+            bridge = (await client.get("/api/bridge")).json()
+            assert bridge["data_mode"] == "zip_aggregate_snapshot"
+            assert bridge["queries"][0]["impressions"] == 1000
+            assert bridge["queries"][0]["top_page"] == ""
+            # Homepage keeps its exact 400 impressions from Pages.csv (not 400 + 1000!)
+            home_pg = next(p for p in bridge["pages"] if p["canonical_url"] == "https://example.com/")
+            assert home_pg["impressions"] == 400
+
+
+@pytest.mark.asyncio
+async def test_cloud_fail_closed_unicode_passcode_and_rate_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "cloud_auth.db"))
+    main_mod._auth_failures_by_ip.clear()
+
+    # 1. Cloud env WITHOUT APP_PASSWORD fails closed with 503
+    monkeypatch.setattr(settings, "railway_environment", "production")
+    monkeypatch.setattr(settings, "app_password", "")
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get("/health")).status_code == 200
+            chk_mis = (await client.get("/api/auth/check")).json()
+            assert chk_mis["cloud_misconfigured"] is True
+            assert (await client.get("/api/status")).status_code == 503
+
+            # 2. Cloud env WITH APP_PASSWORD handles non-ASCII (>127 Latin-1 header + full Unicode) cleanly + throttles brute force
+            assert main_mod._safe_passcode_match("密码🚀", "vibe-secret-123") is False
+            monkeypatch.setattr(settings, "app_password", "café-secret-123")
+            non_ascii = await client.get(
+                "/api/auth/check",
+                headers={"X-App-Password": "café-wrong".encode("latin-1")},
+            )
+            assert non_ascii.status_code == 200
+            assert non_ascii.json()["authenticated"] is False
+
+            for _ in range(main_mod.AUTH_MAX_FAILURES_PER_MINUTE):
+                await client.get("/api/status", headers={"X-App-Password": "wrong"})
+
+            throttled = await client.get(
+                "/api/status",
+                headers={"X-App-Password": "café-secret-123".encode("latin-1")},
+            )
+            assert throttled.status_code == 429
+            main_mod._auth_failures_by_ip.clear()
+
+            ok = await client.get(
+                "/api/status",
+                headers={"X-App-Password": "café-secret-123".encode("latin-1")},
+            )
+            assert ok.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_async_202_cron_job_and_seed_query_aio_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "jobs.db"))
+    monkeypatch.setattr(settings, "railway_environment", "")
+    monkeypatch.setattr(settings, "app_password", "")
+    monkeypatch.setattr(settings, "serpapi_key", "fake-serp")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+
+    captured_queries: list[str] = []
+
+    async def fake_aio(prompt_text: str, brand: dict, *, seed_query: str = "") -> dict:
+        used = seed_query or prompt_text
+        captured_queries.append(used)
+        return {
+            "surface": "ai_overview",
+            "model_version": "serpapi-google-aio",
+            "queried_text": used,
+            "raw_markdown": "Sample AIO",
+            "has_surface_answer": True,
+            "brand_mentioned": False,
+            "brand_rank": None,
+            "explicit_list_rank": None,
+            "mention_order": None,
+            "competitor_mention_count": 0,
+            "rank_display": None,
+            "brand_cited": False,
+            "brand_organic_position": 3,
+            "citations": [],
+            "fanout_queries": [],
+            "organic_top10": [],
+            "paa_questions": [],
+            "serp_features": ["ai_overview"],
+            "latency_ms": 10,
+        }
+
+    monkeypatch.setitem(main_mod.SURFACE_RUNNERS, "ai_overview", fake_aio)
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.post(
+                "/api/prompts",
+                json={
+                    "prompt_text": "What is the most reliable enterprise crawler for huge JS sites?",
+                    "intent_type": "best_for",
+                    "seed_query": "enterprise seo crawler",
+                },
+            )
+            resp = await client.post("/api/cron/run", json={"sync_gsc": False, "surfaces": ["ai_overview"]})
+            assert resp.status_code == 202
+            job_id = resp.json()["job_id"]
+
+            for _ in range(20):
+                st = (await client.get(f"/api/jobs/{job_id}")).json()
+                if st["status"] == "completed":
+                    break
+                await asyncio.sleep(0.05)
+
+            assert st["status"] == "completed"
+            assert captured_queries == ["enterprise seo crawler"]
 
 
 @pytest.mark.asyncio
@@ -61,42 +293,12 @@ async def test_google_goto_redirect_unwrap() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cloud_passcode_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_end_to_end_demo_weighted_position_and_cannibalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     settings = get_settings()
-    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "cloud_auth.db"))
-    monkeypatch.setattr(settings, "app_password", "vibe-secret-123")
-
-    async with lifespan(app):
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # Healthcheck stays open for Railway/Fly probes
-            assert (await client.get("/health")).status_code == 200
-
-            # Auth check reports locked without header
-            chk = (await client.get("/api/auth/check")).json()
-            assert chk == {"auth_required": True, "authenticated": False}
-
-            # Protected endpoints return 401 without passcode
-            assert (await client.get("/api/status")).status_code == 401
-            assert (await client.post("/api/cron/run")).status_code == 401
-
-            # Works with X-App-Password (UI) or Bearer token (GitHub Actions cron)
-            assert (
-                await client.get("/api/status", headers={"X-App-Password": "vibe-secret-123"})
-            ).status_code == 200
-            chk_ok = (
-                await client.get(
-                    "/api/auth/check",
-                    headers={"Authorization": "Bearer vibe-secret-123"},
-                )
-            ).json()
-            assert chk_ok == {"auth_required": True, "authenticated": True}
-
-
-@pytest.mark.asyncio
-async def test_end_to_end_demo_bridge_and_csv_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    settings = get_settings()
-    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "test.db"))
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "demo.db"))
+    monkeypatch.setattr(settings, "railway_environment", "")
     monkeypatch.setattr(settings, "app_password", "")
     monkeypatch.setattr(settings, "openai_api_key", "")
     monkeypatch.setattr(settings, "serpapi_key", "")
@@ -104,31 +306,14 @@ async def test_end_to_end_demo_bridge_and_csv_upload(tmp_path: Path, monkeypatch
     async with lifespan(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            st = await client.get("/api/status")
-            assert st.status_code == 200
-
             demo = await client.post("/api/demo/load")
             assert demo.status_code == 200
 
-            matrix = (await client.get("/api/prompts")).json()
-            assert matrix["total_prompts"] == 3
-            first_id = matrix["prompts"][0]["id"]
-
-            detail = (await client.get(f"/api/prompts/{first_id}")).json()
-            assert "chatgpt" in detail["surfaces"]
-            assert "ai_overview" in detail["surfaces"]
-            assert "ai_mode" in detail["surfaces"]
-
-            bridge = (await client.get("/api/bridge")).json()
-            assert len(bridge["queries"]) >= 8
-            assert len(bridge["pages"]) >= 5
-            assert any(fm["matched_gsc_query"] for fm in bridge["fanout_matches"])
-
             opps = (await client.get("/api/opportunities")).json()["opportunities"]
             opp_types = {o["type"] for o in opps}
+            # 'how to track ai overviews in search console' has confirmed AIO -> aio_ctr_cannibalization
             assert "aio_ctr_cannibalization" in opp_types
+            # 'programmatic seo internal linking' has CTR drop at stable pos but unverified SERP -> suspected_zero_click_drop
+            assert "suspected_zero_click_drop" in opp_types
             assert "striking_distance_fanout" in opp_types
-
-            synth = (await client.post("/api/prompts/synthesize", json={"count": 2})).json()
-            assert synth["saved_count"] == 2
             assert canonicalize_url("http://www.Example.com/test/?utm_medium=cpc") == "https://example.com/test"

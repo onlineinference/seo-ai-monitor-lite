@@ -30,23 +30,42 @@ export interface BrandProfile {
   updated_at?: string;
 }
 
+export type GscDataMode =
+  | "empty"
+  | "zip_aggregate_snapshot"
+  | "granular_single_period"
+  | "granular_time_series";
+
 export interface ApiStatus {
   openai_configured: boolean;
   serpapi_configured: boolean;
   gsc_api_configured: boolean;
-  gsc_accessible_sites: string[];
   available_surfaces: string[];
   openai_model: string;
   gsc_row_count: number;
+  gsc_data_mode: GscDataMode;
   prompt_count: number;
   persistent_volume?: boolean;
   auth_enabled?: boolean;
 }
 
+export interface ScanJobState {
+  status: "idle" | "running" | "completed" | "failed";
+  job_id?: string;
+  surfaces?: string[];
+  total_prompts?: number;
+  completed_prompts?: number;
+  errors?: string[];
+  started_at?: string;
+  finished_at?: string | null;
+}
+
 export interface SurfaceCell {
   has_surface_answer: boolean;
+  queried_text?: string;
   brand_mentioned: boolean;
   brand_rank: number | null;
+  rank_display: string | null;
   brand_cited: boolean;
   brand_organic_position: number | null;
   citation_count: number;
@@ -67,6 +86,7 @@ export interface PromptMatrixItem {
     clicks: number;
     impressions: number;
     avg_position: number;
+    match_method?: string;
   } | null;
 }
 
@@ -103,10 +123,14 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   checkAuth: (candidatePasscode?: string) =>
-    req<{ auth_required: boolean; authenticated: boolean }>("/api/auth/check", {
-      headers: candidatePasscode ? { "X-App-Password": candidatePasscode } : {},
-    }),
+    req<{ auth_required: boolean; authenticated: boolean; cloud_misconfigured?: boolean }>(
+      "/api/auth/check",
+      {
+        headers: candidatePasscode ? { "X-App-Password": candidatePasscode } : {},
+      }
+    ),
   getStatus: () => req<ApiStatus>("/api/status"),
+  getGscSites: () => req<{ sites: string[] }>("/api/gsc/sites"),
   getBrand: () => req<BrandProfile>("/api/brand"),
   saveBrand: (payload: BrandProfile) =>
     req<BrandProfile>("/api/brand", { method: "PUT", body: JSON.stringify(payload) }),
@@ -118,10 +142,11 @@ export const api = {
   deletePrompt: (id: number) => req<any>(`/api/prompts/${id}`, { method: "DELETE" }),
   getPromptDetail: (id: number) => req<any>(`/api/prompts/${id}`),
   runPrompts: (promptIds?: number[], surfaces?: string[]) =>
-    req<{ prompts_checked: number; surfaces: string[]; errors: string[] }>("/api/prompts/run", {
+    req<ScanJobState>("/api/prompts/run", {
       method: "POST",
       body: JSON.stringify({ prompt_ids: promptIds, surfaces }),
     }),
+  getCurrentJob: () => req<ScanJobState>("/api/jobs/current"),
   runAdhoc: (promptText: string) =>
     req<{ prompt_text: string; results: any[]; errors: string[] }>("/api/prompts/adhoc", {
       method: "POST",
@@ -131,18 +156,31 @@ export const api = {
   uploadGscFile: (file: File) => {
     const fd = new FormData();
     fd.append("file", file);
-    return req<{ filename: string; rows_ingested: number; distinct_queries: number; distinct_pages: number }>(
-      "/api/gsc/upload",
-      { method: "POST", body: fd }
-    );
+    return req<{
+      filename: string;
+      data_mode: GscDataMode;
+      rows_ingested: number;
+      distinct_queries: number;
+      distinct_pages: number;
+    }>("/api/gsc/upload", { method: "POST", body: fd });
   },
   syncGscApi: (days = 28) =>
-    req<{ site_url: string; rows_ingested: number }>(`/api/gsc/sync?days=${days}`, { method: "POST" }),
+    req<{
+      site_url: string;
+      data_mode: GscDataMode;
+      rows_ingested: number;
+      pages_fetched: number;
+    }>(`/api/gsc/sync?days=${days}`, { method: "POST" }),
 
   getBridge: (search?: string) =>
-    req<{ queries: any[]; pages: any[]; fanout_matches: any[] }>(
-      `/api/bridge${search ? `?search=${encodeURIComponent(search)}` : ""}`
-    ),
+    req<{
+      data_mode: GscDataMode;
+      total_queries: number;
+      total_pages: number;
+      queries: any[];
+      pages: any[];
+      fanout_matches: any[];
+    }>(`/api/bridge${search ? `?search=${encodeURIComponent(search)}` : ""}`),
   enrichKeyword: (query: string) =>
     req<any>("/api/keywords/enrich", { method: "POST", body: JSON.stringify({ query }) }),
   synthesizePrompts: (payload: { count?: number; seed_query?: string; auto_save?: boolean }) =>

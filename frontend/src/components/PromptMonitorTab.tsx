@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   ExternalLink,
+  Loader2,
   MinusCircle,
   Play,
   Plus,
@@ -14,9 +15,14 @@ import {
 import { api, ApiStatus, PromptMatrixItem } from "../api";
 
 const SURFACES = [
-  { id: "ai_overview", label: "Google AI Overview", badge: "SerpApi SERP" },
-  { id: "ai_mode", label: "Google AI Mode", badge: "SerpApi AI Mode" },
-  { id: "chatgpt", label: "ChatGPT Search", badge: "OpenAI web_search" },
+  { id: "ai_overview", label: "Google AI Overview", colLabel: "AI Overview", badge: "SerpApi SERP" },
+  { id: "ai_mode", label: "Google AI Mode", colLabel: "AI Mode", badge: "SerpApi AI Mode" },
+  {
+    id: "chatgpt",
+    label: "OpenAI Web Search (ChatGPT Proxy)",
+    colLabel: "OpenAI Web (ChatGPT Proxy)",
+    badge: "Responses API web_search",
+  },
 ] as const;
 
 export function PromptMonitorTab({
@@ -30,12 +36,10 @@ export function PromptMonitorTab({
   const [search, setSearch] = useState("");
   const [selectedPromptId, setSelectedPromptId] = useState<number | null>(null);
 
-  // Add prompt state
   const [newPrompt, setNewPrompt] = useState("");
   const [newIntent, setNewIntent] = useState("evaluation");
   const [newSeed, setNewSeed] = useState("");
 
-  // Ad-hoc live check state
   const [showAdhoc, setShowAdhoc] = useState(false);
   const [adhocText, setAdhocText] = useState("");
   const [adhocResult, setAdhocResult] = useState<any | null>(null);
@@ -45,6 +49,33 @@ export function PromptMonitorTab({
     queryKey: ["prompts"],
     queryFn: api.getPrompts,
   });
+
+  // Poll background scan job when running
+  const { data: jobState } = useQuery({
+    queryKey: ["current-job"],
+    queryFn: api.getCurrentJob,
+    refetchInterval: (query) =>
+      query.state.data?.status === "running" ? 2000 : false,
+  });
+
+  const prevJobStatus = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const curr = jobState?.status;
+    if (prevJobStatus.current === "running" && curr && curr !== "running") {
+      if (jobState?.errors?.length) {
+        setRunError(jobState.errors.slice(0, 3).join(" · "));
+      }
+      qc.invalidateQueries({ queryKey: ["prompts"] });
+      qc.invalidateQueries({ queryKey: ["bridge"] });
+      qc.invalidateQueries({ queryKey: ["opportunities"] });
+      if (selectedPromptId !== null) {
+        qc.invalidateQueries({ queryKey: ["prompt-detail", selectedPromptId] });
+      }
+    }
+    prevJobStatus.current = curr;
+  }, [jobState, qc, selectedPromptId]);
+
+  const isJobRunning = jobState?.status === "running";
 
   const { data: detail, isLoading: detailLoading } = useQuery({
     queryKey: ["prompt-detail", selectedPromptId],
@@ -77,14 +108,9 @@ export function PromptMonitorTab({
 
   const runMut = useMutation({
     mutationFn: (promptIds?: number[]) => api.runPrompts(promptIds),
-    onSuccess: (res) => {
-      setRunError(res.errors?.length ? res.errors.join(" · ") : null);
-      qc.invalidateQueries({ queryKey: ["prompts"] });
-      qc.invalidateQueries({ queryKey: ["bridge"] });
-      qc.invalidateQueries({ queryKey: ["opportunities"] });
-      if (selectedPromptId) {
-        qc.invalidateQueries({ queryKey: ["prompt-detail", selectedPromptId] });
-      }
+    onSuccess: () => {
+      setRunError(null);
+      qc.invalidateQueries({ queryKey: ["current-job"] });
     },
     onError: (err: Error) => setRunError(err.message),
   });
@@ -113,7 +139,7 @@ export function PromptMonitorTab({
           return (
             <div
               key={s.id}
-              className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 flex items-center justify-between"
+              className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 flex items-center justify-between gap-2"
             >
               <div>
                 <div className="text-xs text-slate-400">{s.label}</div>
@@ -125,13 +151,32 @@ export function PromptMonitorTab({
                   {citePct}% cited link · {stats?.runs || 0} checked
                 </div>
               </div>
-              <span className="px-2 py-1 rounded text-[11px] bg-slate-800 text-slate-300 border border-slate-700">
+              <span className="px-2 py-1 rounded text-[10px] bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
                 {s.badge}
               </span>
             </div>
           );
         })}
       </div>
+
+      {/* Live Background Job Progress Banner */}
+      {isJobRunning && (
+        <div className="rounded-xl border border-indigo-500/40 bg-indigo-950/30 px-4 py-3 flex items-center justify-between text-xs text-indigo-200">
+          <div className="flex items-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+            <span>
+              Background scan running:{" "}
+              <strong>
+                {jobState.completed_prompts ?? 0} / {jobState.total_prompts ?? 0}
+              </strong>{" "}
+              prompts completed across {(jobState.surfaces || []).join(", ")}
+            </span>
+          </div>
+          <span className="font-mono text-[11px] text-indigo-300">
+            Job {jobState.job_id}
+          </span>
+        </div>
+      )}
 
       {runError && (
         <div className="rounded-lg border border-rose-500/30 bg-rose-950/25 px-4 py-2.5 text-xs text-rose-200 flex items-center justify-between">
@@ -169,12 +214,18 @@ export function PromptMonitorTab({
               <Sparkles className="w-3.5 h-3.5" /> Instant Live Test
             </button>
             <button
-              disabled={runMut.isPending || status.available_surfaces.length === 0 || prompts.length === 0}
+              disabled={
+                runMut.isPending ||
+                isJobRunning ||
+                status.available_surfaces.length === 0 ||
+                prompts.length === 0
+              }
               onClick={() => runMut.mutate(undefined)}
+              title="Uses 2-3 SerpApi searches + 1 OpenAI web_search call per prompt"
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white"
             >
               <Play className="w-3.5 h-3.5" />
-              {runMut.isPending ? "Running Surfaces..." : "Run All Prompts"}
+              {isJobRunning ? "Scan Running..." : "Run All Prompts"}
             </button>
           </div>
         </div>
@@ -184,14 +235,14 @@ export function PromptMonitorTab({
           <input
             value={newPrompt}
             onChange={(e) => setNewPrompt(e.target.value)}
-            placeholder="Add a buyer prompt (e.g., What are the best technical SEO crawlers for JS sites?)"
+            placeholder="Conversational prompt (for AI Mode & OpenAI web_search)..."
             className="flex-1 px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-800 text-white"
           />
           <input
             value={newSeed}
             onChange={(e) => setNewSeed(e.target.value)}
-            placeholder="Optional linked GSC query..."
-            className="sm:w-52 px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-800 text-slate-200"
+            placeholder="Seed keyword (used for Google AIO & Organic Top 10)..."
+            className="sm:w-64 px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-800 text-slate-200"
           />
           <select
             value={newIntent}
@@ -228,7 +279,7 @@ export function PromptMonitorTab({
             <input
               value={adhocText}
               onChange={(e) => setAdhocText(e.target.value)}
-              placeholder="Type any prompt to query AI Overviews, AI Mode & ChatGPT live..."
+              placeholder="Type any prompt to query AI Overviews, AI Mode & OpenAI web_search live..."
               className="flex-1 px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-800 text-white"
             />
             <button
@@ -246,7 +297,9 @@ export function PromptMonitorTab({
                   <div className="flex items-center justify-between font-semibold text-white">
                     <span>{r.surface}</span>
                     <span className={r.brand_mentioned ? "text-emerald-300" : "text-slate-500"}>
-                      {r.brand_mentioned ? `Mentioned ${r.brand_rank ? `#${r.brand_rank}` : ""}` : "Not Mentioned"}
+                      {r.brand_mentioned
+                        ? `Mentioned${r.rank_display ? ` · ${r.rank_display}` : ""}`
+                        : "Not Mentioned"}
                     </span>
                   </div>
                   {r.fanout_queries?.length > 0 && (
@@ -267,11 +320,13 @@ export function PromptMonitorTab({
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
-              <th className="py-3 px-4">Tracked Prompt &amp; Connected GSC Query</th>
+              <th className="py-3 px-4">Tracked Prompt &amp; Seed / GSC Keyword</th>
               <th className="py-3 px-3">Intent</th>
-              <th className="py-3 px-3 text-center">AI Overview</th>
-              <th className="py-3 px-3 text-center">AI Mode</th>
-              <th className="py-3 px-3 text-center">ChatGPT</th>
+              {SURFACES.map((s) => (
+                <th key={s.id} className="py-3 px-3 text-center">
+                  {s.colLabel}
+                </th>
+              ))}
               <th className="py-3 px-3 text-right">Actions</th>
             </tr>
           </thead>
@@ -300,12 +355,12 @@ export function PromptMonitorTab({
                     <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-slate-400">
                       {p.matched_gsc ? (
                         <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                          GSC: &ldquo;{p.matched_gsc.query}&rdquo; · {p.matched_gsc.impressions.toLocaleString()} impr · Pos{" "}
-                          {p.matched_gsc.avg_position}
+                          GSC ({p.matched_gsc.match_method}): &ldquo;{p.matched_gsc.query}&rdquo; ·{" "}
+                          {p.matched_gsc.impressions.toLocaleString()} impr · Pos {p.matched_gsc.avg_position}
                         </span>
                       ) : p.seed_query ? (
                         <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300">
-                          Seed: {p.seed_query}
+                          SERP Seed: {p.seed_query}
                         </span>
                       ) : null}
                     </div>
@@ -338,7 +393,7 @@ export function PromptMonitorTab({
                           {cell.brand_mentioned || cell.brand_cited ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                               <CheckCircle2 className="w-3 h-3" />
-                              {cell.brand_rank ? `#${cell.brand_rank}` : "Mentioned"}
+                              {cell.rank_display || "Mentioned"}
                               {cell.brand_cited ? " · Cited" : ""}
                             </span>
                           ) : (
@@ -366,7 +421,7 @@ export function PromptMonitorTab({
                   >
                     <div className="inline-flex items-center gap-1.5">
                       <button
-                        disabled={runMut.isPending || status.available_surfaces.length === 0}
+                        disabled={runMut.isPending || isJobRunning || status.available_surfaces.length === 0}
                         onClick={() => runMut.mutate([p.id])}
                         title="Run live check on this prompt"
                         className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-indigo-300"
@@ -404,11 +459,12 @@ export function PromptMonitorTab({
                 {detail?.matched_gsc && (
                   <div className="mt-2 inline-flex flex-wrap items-center gap-2 px-3 py-1 rounded-lg bg-indigo-950/40 border border-indigo-500/30 text-xs text-indigo-200">
                     <span>
-                      Matched GSC Query: <strong>{detail.matched_gsc.query}</strong>
+                      Matched GSC Query ({detail.matched_gsc.match_method}):{" "}
+                      <strong>{detail.matched_gsc.query}</strong>
                     </span>
                     <span>· {detail.matched_gsc.clicks} clicks</span>
                     <span>· {detail.matched_gsc.impressions.toLocaleString()} impressions</span>
-                    <span>· Avg Pos {detail.matched_gsc.avg_position}</span>
+                    <span>· Weighted Pos {detail.matched_gsc.avg_position}</span>
                   </div>
                 )}
               </div>
@@ -432,7 +488,7 @@ export function PromptMonitorTab({
                       className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 flex flex-col justify-between space-y-3"
                     >
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                        <div className="flex items-center justify-between border-b border-slate-800 pb-2.5 gap-2">
                           <div>
                             <div className="text-sm font-semibold text-white">{s.label}</div>
                             <div className="text-[11px] text-slate-400">
@@ -441,14 +497,14 @@ export function PromptMonitorTab({
                           </div>
                           {run && (
                             <span
-                              className={`px-2 py-0.5 rounded text-xs ${
+                              className={`px-2 py-0.5 rounded text-xs shrink-0 ${
                                 run.brand_mentioned || run.brand_cited
                                   ? "bg-emerald-500/20 text-emerald-300"
                                   : "bg-slate-800 text-slate-400"
                               }`}
                             >
                               {run.brand_mentioned
-                                ? `Mentioned ${run.brand_rank ? `#${run.brand_rank}` : ""}`
+                                ? run.rank_display || "Mentioned"
                                 : run.brand_cited
                                 ? "Cited"
                                 : "Omitted"}
@@ -462,11 +518,20 @@ export function PromptMonitorTab({
                           </p>
                         ) : (
                           <>
-                            {/* ChatGPT Hidden Fan-Out Queries */}
+                            {s.id === "ai_overview" && run.queried_text && (
+                              <div className="text-[11px] text-slate-400 bg-slate-950/60 px-2.5 py-1.5 rounded border border-slate-800">
+                                SERP Query Tested:{" "}
+                                <span className="font-mono text-sky-300">
+                                  &ldquo;{run.queried_text}&rdquo;
+                                </span>
+                              </div>
+                            )}
+
+                            {/* OpenAI Hidden Fan-Out Queries */}
                             {run.fanout_details?.length > 0 && (
                               <div className="space-y-1.5">
                                 <div className="text-[11px] font-medium text-indigo-300">
-                                  Observed ChatGPT Search Fan-Out:
+                                  Observed `web_search` Query Fan-Out:
                                 </div>
                                 <div className="flex flex-col gap-1.5">
                                   {run.fanout_details.map((fd: any, idx: number) => (
@@ -479,8 +544,8 @@ export function PromptMonitorTab({
                                       </div>
                                       {fd.matched_gsc && (
                                         <div className="text-emerald-300 mt-0.5">
-                                          &rarr; GSC &ldquo;{fd.matched_gsc.query}&rdquo; (
-                                          {fd.matched_gsc.impressions} impr, Pos {fd.matched_gsc.avg_position})
+                                          &rarr; GSC ({fd.matched_gsc.match_method}) &ldquo;{fd.matched_gsc.query}&rdquo; (
+                                          {fd.matched_gsc.impressions.toLocaleString()} impr, Pos {fd.matched_gsc.avg_position})
                                         </div>
                                       )}
                                     </div>
@@ -494,7 +559,7 @@ export function PromptMonitorTab({
                               {run.raw_markdown}
                             </div>
 
-                            {/* Organic Top 10 Snapshot (from SerpApi AIO call) */}
+                            {/* Organic Top 10 Snapshot */}
                             {run.organic_top10?.length > 0 && (
                               <div className="space-y-1">
                                 <div className="text-[11px] font-medium text-sky-300">

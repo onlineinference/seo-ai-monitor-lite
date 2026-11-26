@@ -16,7 +16,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Node / Vite
+# Node / Vite / TypeScript
 node_modules/
 frontend/dist/
+*.tsbuildinfo
 .DS_Store
