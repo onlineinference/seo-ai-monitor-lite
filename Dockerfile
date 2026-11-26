@@ -22,7 +22,6 @@ COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY backend/ ./
-COPY sample_data/ /app/sample_data/
 COPY --from=web-builder /web/dist /app/static
 RUN uv sync --frozen --no-dev && mkdir -p /data
 

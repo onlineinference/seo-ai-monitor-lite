@@ -207,6 +207,17 @@ export function App() {
               <CheckCircle2 className="w-3 h-3" />
               OpenAI {status?.openai_configured ? "Ready" : "Missing"}
             </span>
+            <span
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border ${
+                status?.gsc_api_configured
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : "border-slate-800 bg-slate-900 text-slate-500"
+              }`}
+              title="Powers direct Google Search Console API sync (date × query × page)"
+            >
+              <CheckCircle2 className="w-3 h-3" />
+              GSC API {status?.gsc_api_configured ? "Ready" : "Missing"}
+            </span>
             <button
               disabled={demoMutation.isPending}
               onClick={() => demoMutation.mutate()}
@@ -251,7 +262,7 @@ export function App() {
                 Fresh SQLite workspace ready
               </div>
               <p className="text-xs text-slate-300 max-w-2xl">
-                Click <strong>Configure Brand</strong> to enter your domain &amp; competitors and upload a Search Console CSV in Tab 3, or click <strong>Load Demo Project</strong> to explore a pre-populated SEO + AI dataset right away.
+                Click <strong>Configure Brand</strong> to enter your domain, competitors &amp; GSC Property URL and sync via the Search Console API in Tab 3, or click <strong>Load Demo Project</strong> to explore a pre-populated SEO + AI dataset right away.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -416,7 +427,7 @@ function BrandModal({
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <label className="sm:col-span-2 space-y-1">
-            <span className="text-slate-400">GSC Property URL (optional, for API sync)</span>
+            <span className="text-slate-400">GSC Property URL</span>
             {gscSites.length > 0 ? (
               <select
                 value={gscSiteUrl}

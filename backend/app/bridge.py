@@ -130,7 +130,7 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
         distinct_dates = [
             str(r["date"])
             for r in conn.execute(
-                "SELECT DISTINCT date FROM gsc_rows WHERE source_mode = 'granular' ORDER BY date ASC"
+                "SELECT DISTINCT date FROM gsc_rows ORDER BY date ASC"
             ).fetchall()
         ]
         mid_date = (
@@ -144,7 +144,6 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
             SELECT
                 g.query,
                 g.normalized_query,
-                MAX(g.source_mode) AS source_mode,
                 SUM(g.clicks) AS clicks,
                 SUM(g.impressions) AS impressions,
                 SUM(g.position * g.impressions) / NULLIF(SUM(g.impressions), 0) AS weighted_pos,
@@ -157,12 +156,12 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
                     ORDER BY SUM(g2.impressions) DESC
                     LIMIT 1
                 ) AS top_page,
-                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date <= ? THEN g.clicks ELSE 0 END) AS prev_clicks,
-                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date <= ? THEN g.impressions ELSE 0 END) AS prev_imps,
-                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date <= ? THEN g.position * g.impressions ELSE 0 END) AS prev_pos_num,
-                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date > ? THEN g.clicks ELSE 0 END) AS curr_clicks,
-                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date > ? THEN g.impressions ELSE 0 END) AS curr_imps,
-                SUM(CASE WHEN ? != '' AND g.source_mode = 'granular' AND g.date > ? THEN g.position * g.impressions ELSE 0 END) AS curr_pos_num,
+                SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.clicks ELSE 0 END) AS prev_clicks,
+                SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.impressions ELSE 0 END) AS prev_imps,
+                SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.position * g.impressions ELSE 0 END) AS prev_pos_num,
+                SUM(CASE WHEN ? != '' AND g.date > ? THEN g.clicks ELSE 0 END) AS curr_clicks,
+                SUM(CASE WHEN ? != '' AND g.date > ? THEN g.impressions ELSE 0 END) AS curr_imps,
+                SUM(CASE WHEN ? != '' AND g.date > ? THEN g.position * g.impressions ELSE 0 END) AS curr_pos_num,
                 ks.has_ai_overview,
                 ks.aio_brand_cited,
                 ks.aio_brand_mentioned,
@@ -209,7 +208,6 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
             {
                 "query": str(r["query"]),
                 "normalized_query": str(r["normalized_query"]),
-                "source_mode": str(r["source_mode"] or "granular"),
                 "top_page": str(r["top_page"] or ""),
                 "clicks": clicks,
                 "impressions": imps,
@@ -473,44 +471,30 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
 
     with get_conn() as conn:
         prompt_rows = conn.execute("SELECT * FROM prompts").fetchall()
-        if data_mode == "zip_aggregate_snapshot":
-            page_rows = conn.execute(
-                """
-                SELECT
-                    canonical_url,
-                    clicks,
-                    impressions,
-                    position AS avg_position,
-                    '' AS top_query
-                FROM gsc_page_snapshots
-                ORDER BY impressions DESC
-                """
-            ).fetchall()
-        else:
-            page_rows = conn.execute(
-                """
-                SELECT
-                    canonical_url,
-                    SUM(clicks) AS clicks,
-                    SUM(impressions) AS impressions,
-                    COALESCE(
-                        SUM(position * impressions) / NULLIF(SUM(impressions), 0),
-                        AVG(position)
-                    ) AS avg_position,
-                    (
-                        SELECT g2.query
-                        FROM gsc_rows g2
-                        WHERE g2.canonical_url = gsc_rows.canonical_url
-                        GROUP BY g2.query
-                        ORDER BY SUM(g2.impressions) DESC
-                        LIMIT 1
-                    ) AS top_query
-                FROM gsc_rows
-                WHERE canonical_url != ''
-                GROUP BY canonical_url
-                ORDER BY impressions DESC
-                """
-            ).fetchall()
+        page_rows = conn.execute(
+            """
+            SELECT
+                canonical_url,
+                SUM(clicks) AS clicks,
+                SUM(impressions) AS impressions,
+                COALESCE(
+                    SUM(position * impressions) / NULLIF(SUM(impressions), 0),
+                    AVG(position)
+                ) AS avg_position,
+                (
+                    SELECT g2.query
+                    FROM gsc_rows g2
+                    WHERE g2.canonical_url = gsc_rows.canonical_url
+                    GROUP BY g2.query
+                    ORDER BY SUM(g2.impressions) DESC
+                    LIMIT 1
+                ) AS top_query
+            FROM gsc_rows
+            WHERE canonical_url != ''
+            GROUP BY canonical_url
+            ORDER BY impressions DESC
+            """
+        ).fetchall()
 
     citations_by_url: dict[str, set[str]] = {}
     citation_count_by_url: dict[str, int] = {}

@@ -72,22 +72,11 @@ CREATE TABLE IF NOT EXISTS gsc_rows (
     impressions INTEGER NOT NULL DEFAULT 0,
     ctr REAL NOT NULL DEFAULT 0.0,
     position REAL NOT NULL DEFAULT 0.0,
-    source_mode TEXT NOT NULL DEFAULT 'granular', -- 'granular' | 'zip_snapshot'
     PRIMARY KEY (date, query, page_url)
 );
 
 CREATE INDEX IF NOT EXISTS idx_gsc_norm_query ON gsc_rows(normalized_query);
 CREATE INDEX IF NOT EXISTS idx_gsc_canon_url ON gsc_rows(canonical_url);
-
-CREATE TABLE IF NOT EXISTS gsc_page_snapshots (
-    canonical_url TEXT PRIMARY KEY,
-    page_url TEXT NOT NULL,
-    clicks INTEGER NOT NULL DEFAULT 0,
-    impressions INTEGER NOT NULL DEFAULT 0,
-    ctr REAL NOT NULL DEFAULT 0.0,
-    position REAL NOT NULL DEFAULT 0.0,
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
 
 CREATE TABLE IF NOT EXISTS keyword_signals (
     normalized_query TEXT PRIMARY KEY,
@@ -130,13 +119,14 @@ def _ensure_column(conn: sqlite3.Connection, table: str, col: str, ddl: str) -> 
 def init_db() -> None:
     with get_conn() as conn:
         conn.executescript(SCHEMA_SQL)
+        conn.execute("DROP TABLE IF EXISTS gsc_page_snapshots")
+        conn.execute("DELETE FROM gsc_rows WHERE page_url = ''")
         # Non-destructive migrations for existing SQLite databases
         _ensure_column(conn, "prompt_runs", "queried_text", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "prompt_runs", "explicit_list_rank", "INTEGER")
         _ensure_column(conn, "prompt_runs", "mention_order", "INTEGER")
         _ensure_column(conn, "prompt_runs", "competitor_mention_count", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "prompt_runs", "rank_display", "TEXT")
-        _ensure_column(conn, "gsc_rows", "source_mode", "TEXT NOT NULL DEFAULT 'granular'")
         _ensure_column(conn, "keyword_signals", "aio_brand_mentioned", "INTEGER")
 
         cur = conn.execute("SELECT COUNT(*) AS cnt FROM brand_profile")

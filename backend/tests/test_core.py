@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-import io
-import zipfile
 from pathlib import Path
 
 import httpx
 import numpy as np
 import pytest
 
+from app import gsc as gsc_mod
 from app import main as main_mod
 from app.bridge import _load_embedding_vectors, match_text_to_gsc
 from app.config import Settings, get_settings, redact_secrets
-from app.db import get_conn
+from app.db import get_conn, save_brand_profile
 from app.main import app, lifespan
 from app.scorer import canonicalize_url, score_surface_response
 from app.surfaces import resolve_google_redirect_url
@@ -120,52 +119,63 @@ async def test_embedding_table_vectors_drive_semantic_matching(
 
 
 @pytest.mark.asyncio
-async def test_native_gsc_zip_snapshot_replaces_without_homepage_pollution(
+async def test_gsc_api_startrow_pagination_and_bridge_attribution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = get_settings()
-    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "zip.db"))
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "gsc_api.db"))
     monkeypatch.setattr(settings, "app_password", "")
+    monkeypatch.setattr(gsc_mod, "GSC_PAGE_SIZE", 2)
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr(
-            "Queries.csv",
-            "Top queries,Clicks,Impressions,CTR,Position\n"
-            "seo audit tool,50,1000,5.0%,4.2\n",
-        )
-        zf.writestr(
-            "Pages.csv",
-            "Top pages,Clicks,Impressions,CTR,Position\n"
-            "https://example.com/,20,400,5.0%,2.1\n"
-            "https://example.com/guide,30,600,5.0%,5.0\n",
-        )
-    zip_bytes = buf.getvalue()
+    async def fake_token() -> str:
+        return "ya29.fake-token"
+
+    monkeypatch.setattr(gsc_mod, "get_gsc_bearer_token", fake_token)
+
+    page_payloads = [
+        [
+            {"keys": ["2026-11-01", "seo audit tool", "https://example.com/guide"], "clicks": 30, "impressions": 600, "ctr": 0.05, "position": 3.0},
+            {"keys": ["2026-11-18", "seo audit tool", "https://example.com/guide"], "clicks": 20, "impressions": 400, "ctr": 0.05, "position": 5.0},
+        ],
+        [
+            {"keys": ["2026-11-18", "brand home", "https://example.com/"], "clicks": 40, "impressions": 400, "ctr": 0.1, "position": 1.2},
+        ],
+    ]
+    seen_start_rows: list[int] = []
+    real_async_client = httpx.AsyncClient
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        body = _json.loads(req.content.decode())
+        sr = int(body["startRow"])
+        seen_start_rows.append(sr)
+        idx = 0 if sr == 0 else 1
+        return httpx.Response(200, json={"rows": page_payloads[idx]})
+
+    monkeypatch.setattr(
+        gsc_mod.httpx,
+        "AsyncClient",
+        lambda **kw: real_async_client(**{"transport": httpx.MockTransport(handler), **kw}),
+    )
 
     async with lifespan(app):
+        save_brand_profile({"name": "Example", "domain": "example.com", "gsc_site_url": "sc-domain:example.com"})
+        res = await gsc_mod.sync_gsc_api(days=28, max_rows=10)
+        assert seen_start_rows == [0, 2]
+        assert res["pages_fetched"] == 2
+        assert res["rows_ingested"] == 3
+        assert res["data_mode"] == "time_series"
+
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            r1 = await client.post(
-                "/api/gsc/upload",
-                files={"file": ("gsc_export.zip", zip_bytes, "application/zip")},
-            )
-            assert r1.status_code == 200
-            assert r1.json()["data_mode"] == "zip_aggregate_snapshot"
-
-            # Re-uploading the ZIP replaces rather than summing
-            r2 = await client.post(
-                "/api/gsc/upload",
-                files={"file": ("gsc_export.zip", zip_bytes, "application/zip")},
-            )
-            assert r2.status_code == 200
-
             bridge = (await client.get("/api/bridge")).json()
-            assert bridge["data_mode"] == "zip_aggregate_snapshot"
-            assert bridge["queries"][0]["impressions"] == 1000
-            assert bridge["queries"][0]["top_page"] == ""
-            # Homepage keeps its exact 400 impressions from Pages.csv (not 400 + 1000!)
-            home_pg = next(p for p in bridge["pages"] if p["canonical_url"] == "https://example.com/")
-            assert home_pg["impressions"] == 400
+            assert bridge["data_mode"] == "time_series"
+            audit_q = next(q for q in bridge["queries"] if q["query"] == "seo audit tool")
+            assert audit_q["impressions"] == 1000
+            assert audit_q["top_page"] == "https://example.com/guide"
+            # Impression-weighted position: (3.0*600 + 5.0*400) / 1000 = 3.8 (NOT unweighted 4.0)
+            assert audit_q["avg_position"] == 3.8
 
 
 @pytest.mark.asyncio

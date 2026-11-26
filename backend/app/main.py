@@ -13,11 +13,9 @@ from typing import Annotated, Any
 from fastapi import (
     Depends,
     FastAPI,
-    File,
     Header,
     HTTPException,
     Request,
-    UploadFile,
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,9 +35,7 @@ from app.config import get_settings, redact_secrets
 from app.db import get_brand_profile, get_conn, init_db, save_brand_profile
 from app.demo_seed import load_demo_project
 from app.gsc import (
-    MAX_UPLOAD_BYTES,
     get_gsc_data_mode,
-    ingest_gsc_upload,
     list_gsc_sites,
     sync_gsc_api,
 )
@@ -252,7 +248,6 @@ async def api_status() -> dict[str, Any]:
     gsc_configured = s.get_google_service_account_info() is not None
     with get_conn() as conn:
         gsc_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM gsc_rows").fetchone()["cnt"]
-        snap_p_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM gsc_page_snapshots").fetchone()["cnt"]
         prompt_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM prompts").fetchone()["cnt"]
     return {
         "openai_configured": bool(s.openai_api_key),
@@ -260,7 +255,7 @@ async def api_status() -> dict[str, Any]:
         "gsc_api_configured": gsc_configured,
         "available_surfaces": available_surfaces(),
         "openai_model": s.openai_model,
-        "gsc_row_count": int(gsc_cnt) + int(snap_p_cnt),
+        "gsc_row_count": int(gsc_cnt),
         "gsc_data_mode": get_gsc_data_mode(),
         "prompt_count": int(prompt_cnt),
         "persistent_volume": s.using_persistent_volume,
@@ -472,30 +467,6 @@ async def adhoc_check(payload: AdhocCheckPayload) -> dict[str, Any]:
         else:
             results.append(item)
     return {"prompt_text": text, "results": results, "errors": errors}
-
-
-@app.post("/api/gsc/upload", dependencies=[Depends(verify_passcode)])
-async def upload_gsc_file(file: Annotated[UploadFile, File(...)]) -> dict[str, Any]:
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = await file.read(65536)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail="File exceeds the 25 MB upload limit.",
-            )
-        chunks.append(chunk)
-
-    try:
-        res = ingest_gsc_upload(b"".join(chunks), file.filename or "upload.csv")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=redact_secrets(exc)) from exc
-    await ensure_semantic_embeddings()
-    return res
 
 
 @app.post("/api/gsc/sync", dependencies=[Depends(verify_passcode)])

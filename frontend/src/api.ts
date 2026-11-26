@@ -30,11 +30,7 @@ export interface BrandProfile {
   updated_at?: string;
 }
 
-export type GscDataMode =
-  | "empty"
-  | "zip_aggregate_snapshot"
-  | "granular_single_period"
-  | "granular_time_series";
+export type GscDataMode = "empty" | "single_day" | "time_series";
 
 export interface ApiStatus {
   openai_configured: boolean;
@@ -109,7 +105,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
-      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      "Content-Type": "application/json",
       ...(passcode ? { "X-App-Password": passcode } : {}),
       ...(init?.headers || {}),
     },
@@ -153,23 +149,17 @@ export const api = {
       body: JSON.stringify({ prompt_text: promptText }),
     }),
 
-  uploadGscFile: (file: File) => {
-    const fd = new FormData();
-    fd.append("file", file);
-    return req<{
-      filename: string;
-      data_mode: GscDataMode;
-      rows_ingested: number;
-      distinct_queries: number;
-      distinct_pages: number;
-    }>("/api/gsc/upload", { method: "POST", body: fd });
-  },
   syncGscApi: (days = 28) =>
     req<{
       site_url: string;
       data_mode: GscDataMode;
       rows_ingested: number;
+      distinct_queries: number;
+      distinct_pages: number;
       pages_fetched: number;
+      truncated: boolean;
+      start_date: string;
+      end_date: string;
     }>(`/api/gsc/sync?days=${days}`, { method: "POST" }),
 
   getBridge: (search?: string) =>

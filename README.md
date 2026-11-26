@@ -2,13 +2,13 @@
 
 A local-first, cloud-ready SEO & AI Search monitoring tool designed to be cloned, understood, and extended in minutes.
 
-It connects **3 live AI search surfaces** (**Google AI Overviews**, **Google AI Mode**, and **OpenAI Web Search** as an API proxy for ChatGPT Search) directly to **Google Search Console** (`query` + `page` clicks, impressions, CTR, and impression-weighted position) and **free SERP keyword signals** (Organic Top-10 rank, People Also Ask, Related Searches, SERP feature flags, and Google Autocomplete expansions).
+It connects **3 live AI search surfaces** (**Google AI Overviews**, **Google AI Mode**, and **OpenAI Web Search** as an API proxy for ChatGPT Search) directly to the **Google Search Console API** (`date × query × page` clicks, impressions, CTR, and impression-weighted position) and **SERP keyword signals** (Organic Top-10 rank, People Also Ask, Related Searches, SERP feature flags, and Google Autocomplete expansions).
 
 ---
 
 ## API Keys, Credit Math & Important Methodology Caveats
 
-### 1. Two API Keys Power All Three Surfaces
+### 1. Three Integrations Power Everything
 - **`OPENAI_API_KEY`**:
   - Runs web-grounded prompts via the OpenAI Responses API (`tools=[{"type": "web_search"}]`), capturing inline `url_citation` links **and** the hidden `web_search_call` **fan-out queries** the model executed.
   - Embeds top Search Console queries, prompts, and fan-out strings into SQLite (`text-embedding-3-small`) for semantic matching, and powers 1-click GSC-to-Prompt synthesis.
@@ -16,6 +16,8 @@ It connects **3 live AI search surfaces** (**Google AI Overviews**, **Google AI 
 - **`SERPAPI_KEY`**:
   - Captures real consumer **Google AI Overviews** (including `<60s` `page_token` follow-ups and `google.com/goto` redirect unwrapping), **Google AI Mode**, plus **Organic Top-10 results**, **People Also Ask**, **Related Searches**, and **SERP feature presence**.
   - When a prompt has a linked `seed_query` (e.g., `"best enterprise seo crawler tools"`), **AI Overviews & Organic Top-10** run against that realistic keyword query while **AI Mode & OpenAI Web Search** run against the full conversational buyer prompt.
+- **Google Search Console API (`GOOGLE_APPLICATION_CREDENTIALS` / `GOOGLE_SERVICE_ACCOUNT_JSON`)**:
+  - Unlike GSC's web UI export (which caps at 1,000 rows and splits queries from pages), the Search Console REST API (`searchAnalytics/query`) returns combined **`date × query × page`** rows (`25,000` rows per page via `startRow`, up to `100,000` rows) at `$0` API cost.
 
 ### 2. Expected Credit Usage per Scan
 Be mindful of SerpApi's free tier (`100 searches/month`) before scanning large prompt lists:
@@ -24,7 +26,7 @@ Be mindful of SerpApi's free tier (`100 searches/month`) before scanning large p
   - `+1` credit *only when* Google returns an async `ai_overview.page_token` follow-up (`engine=google_ai_overview`)
   - `+1` credit for `engine=google_ai_mode`
 - **Each tracked prompt scan consumes `1 OpenAI web_search call`** (~`$0.01` tool fee + input/output tokens on `OPENAI_MODEL`, default `gpt-5.4-mini`).
-- **Google Autocomplete expansions cost `$0`** (fetched from Google's public suggest endpoint, falling back to SerpApi only if blocked).
+- **Google Search Console API & Google Autocomplete expansions cost `$0`**.
 
 ---
 
@@ -34,7 +36,7 @@ Be mindful of SerpApi's free tier (`100 searches/month`) before scanning large p
 ```bash
 cp .env.example .env
 ```
-Add your `OPENAI_API_KEY` and `SERPAPI_KEY` (or leave them blank first and click **Load Demo Project** in the UI to explore with realistic sample data at zero cost).
+Add your `OPENAI_API_KEY`, `SERPAPI_KEY`, and `GOOGLE_APPLICATION_CREDENTIALS` (or leave them blank first and click **Load Demo Project** in the UI to explore with realistic sample data at zero cost).
 
 ### 2. Start the Python API (`localhost:8000`)
 ```bash
@@ -54,18 +56,12 @@ Open `http://localhost:5173`.
 
 ---
 
-## Search Console Data Modes (CSV, Native ZIP, or Live API)
+## Setting Up the Google Search Console API (3 Minutes, Free)
 
-Google Search Console exports data in two very different shapes, and this tool handles both honestly:
-
-1. **Combined `date,query,page` CSV or Live GSC API Sync (Full Feature Mode)**
-   - **Live GSC API**: Connect `GOOGLE_APPLICATION_CREDENTIALS` (or `GOOGLE_SERVICE_ACCOUNT_JSON` in the cloud) to paginate up to `100,000` `date × query × page` rows (`25,000` per page via `startRow`).
-   - **Combined CSV**: Upload any Search Console API / Looker / BigQuery export containing `date,query,page,clicks,impressions,ctr,position` (like `sample_data/sample_gsc_export.csv`).
-   - Unlocks **all** bridges, including query-to-page attribution and **position-controlled CTR cannibalization** (`>= 20%` CTR drop with `>= 100` impressions per period and `<= 1.5` impression-weighted position slip).
-
-2. **Native Search Console UI `.zip` Export (Aggregate Snapshot Mode)**
-   - GSC's web UI **Export -> Download CSV** produces separate aggregate `Queries.csv` (no page/date) and `Pages.csv` (no query/date) files.
-   - Uploading that `.zip` stores a clean **Aggregate Snapshot** (replacing prior snapshots on re-upload so metrics never double-count): `Queries.csv` powers the **Query & Fan-Out Bridge**, and `Pages.csv` powers the **Landing Page Citation Bridge**, while the UI notes that period-over-period CTR deltas require multi-date data.
+1. In [Google Cloud Console](https://console.cloud.google.com/), enable the **Google Search Console API**.
+2. Go to **IAM & Admin → Service Accounts → Create Service Account**, then open **Keys → Add Key → Create new key (JSON)** and save the downloaded file locally (never inside the git repo).
+3. Copy the service account's `client_email` (`...@....iam.gserviceaccount.com`), open **Google Search Console → Settings → Users and permissions → Add user**, and grant **Restricted** permission on your property.
+4. Set `GOOGLE_APPLICATION_CREDENTIALS=/absolute/path/to/service-account.json` in your local `.env` (or paste the raw JSON string into `GOOGLE_SERVICE_ACCOUNT_JSON` when deploying to Railway). Open **Configure Brand** in the UI—your GSC properties will populate automatically in the dropdown.
 
 ---
 
@@ -82,13 +78,14 @@ This repo packages both the compiled React SPA and FastAPI into a **single multi
    railway variable set --service app \
      OPENAI_API_KEY=... \
      SERPAPI_KEY=... \
+     GOOGLE_SERVICE_ACCOUNT_JSON="$(cat /path/to/service-account.json)" \
      APP_PASSWORD=choose-a-strong-passcode
    railway domain --service app --port 8000
    railway up --service app --ci -m "Initial deploy"
    ```
 2. **Attach a Persistent Volume at `/data`**:
-   - In the Railway UI: right-click the service -> **Add Volume** -> mount path `/data` (or via CLI after first deploy: `railway volume add -m /data`).
+   - In the Railway UI: right-click the service → **Add Volume** → mount path `/data` (or via CLI after first deploy: `railway volume add -m /data`).
    - Railway injects `RAILWAY_VOLUME_MOUNT_PATH=/data`, and the app automatically stores `/data/monitor.db` on the persistent disk.
 3. **(Optional) Enable Automated Weekly Scans**:
-   - `POST /api/cron/run` starts a non-blocking `202 Accepted` background job (guarded by an `asyncio.Lock`) and `.github/workflows/weekly-scan.yml` polls `/api/jobs/{job_id}` until completion.
+   - `POST /api/cron/run` syncs fresh Search Console API rows and runs your tracked prompts in a non-blocking `202 Accepted` background job (guarded by an `asyncio.Lock`), while `.github/workflows/weekly-scan.yml` polls `/api/jobs/{job_id}` until completion.
    - Add `APP_URL` and `APP_PASSWORD` to GitHub Actions repository secrets and uncomment the `schedule` cron in `.github/workflows/weekly-scan.yml`.

@@ -6,8 +6,8 @@ import {
   Compass,
   Info,
   Plus,
+  RefreshCw,
   Search,
-  Upload,
   Wand2,
 } from "lucide-react";
 import { api, ApiStatus } from "../api";
@@ -80,7 +80,7 @@ export function KeywordBridgeTab({
             onClick={onGoToSync}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200"
           >
-            <Upload className="w-3.5 h-3.5" /> Import GSC CSV / Sync
+            <RefreshCw className="w-3.5 h-3.5" /> Sync GSC API
           </button>
           <button
             disabled={synthMut.isPending || status.gsc_row_count === 0}
@@ -93,20 +93,11 @@ export function KeywordBridgeTab({
         </div>
       </div>
 
-      {/* Honest Data-Mode Banner when Native GSC ZIP or Single-Date CSV is loaded */}
-      {data.data_mode === "zip_aggregate_snapshot" && (
-        <div className="rounded-lg border border-amber-500/30 bg-amber-950/25 px-4 py-3 text-xs text-amber-200 flex items-start gap-2.5">
-          <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-          <div>
-            <strong>Native GSC ZIP Snapshot Mode:</strong> `Queries.csv` and `Pages.csv` are loaded as separate aggregate snapshots (re-uploads replace prior snapshots cleanly). Query fan-out matching and Page URL citation joins work normally; for query&rarr;page attribution and period-over-period CTR cannibalization detection, sync via the live GSC API or upload a combined `date,query,page` CSV.
-          </div>
-        </div>
-      )}
-      {data.data_mode === "granular_single_period" && (
+      {data.data_mode === "single_day" && (
         <div className="rounded-lg border border-sky-500/30 bg-sky-950/25 px-4 py-2.5 text-xs text-sky-200 flex items-center gap-2">
           <Info className="w-4 h-4 text-sky-400 shrink-0" />
           <span>
-            Single-period query+page CSV loaded. Upload multi-date rows or sync the 28-day GSC API to unlock period-over-period CTR cannibalization alerts.
+            Only 1 date of Search Console data is stored right now. Sync a 28-day or 90-day window in Tab 3 to unlock period-over-period CTR cannibalization alerts.
           </span>
         </div>
       )}
@@ -146,7 +137,7 @@ export function KeywordBridgeTab({
             {data.queries.length === 0 ? (
               <tr>
                 <td colSpan={8} className="py-8 text-center text-slate-500">
-                  No Search Console queries yet. Upload a GSC CSV in Tab 3 or click Load Demo Project.
+                  No Search Console queries yet. Sync via the GSC API in Tab 3 or click Load Demo Project.
                 </td>
               </tr>
             ) : (
@@ -453,7 +444,7 @@ export function KeywordBridgeTab({
                     </div>
                   ) : (
                     <div className="text-[11px] text-amber-300/80">
-                      &rarr; Net-new keyword gap (not ranking in your GSC export yet)
+                      &rarr; Net-new keyword gap (not ranking in your Search Console data yet)
                     </div>
                   )}
                 </div>

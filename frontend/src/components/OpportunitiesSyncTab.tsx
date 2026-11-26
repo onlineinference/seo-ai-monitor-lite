@@ -1,10 +1,11 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowUpRight,
+  CheckCircle2,
   Compass,
-  FileSpreadsheet,
+  KeyRound,
   RefreshCw,
   TrendingDown,
   Zap,
@@ -23,7 +24,7 @@ export function OpportunitiesSyncTab({
   onGoToPrompts: () => void;
 }) {
   const qc = useQueryClient();
-  const fileRef = useRef<HTMLInputElement | null>(null);
+  const [daysWindow, setDaysWindow] = useState<number>(28);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
 
@@ -32,28 +33,12 @@ export function OpportunitiesSyncTab({
     queryFn: api.getOpportunities,
   });
 
-  const uploadMut = useMutation({
-    mutationFn: (file: File) => api.uploadGscFile(file),
-    onSuccess: (res) => {
-      setSyncError(null);
-      const modeNote =
-        res.data_mode === "zip_aggregate_snapshot"
-          ? " (Aggregate ZIP snapshot replaced cleanly; connect GSC API or upload a date+query+page CSV for CTR deltas)"
-          : "";
-      setSyncMessage(
-        `Imported ${res.rows_ingested.toLocaleString()} rows (${res.distinct_queries} queries, ${res.distinct_pages} pages) from ${res.filename}${modeNote}.`
-      );
-      qc.invalidateQueries();
-    },
-    onError: (err: Error) => setSyncError(err.message),
-  });
-
   const apiSyncMut = useMutation({
-    mutationFn: () => api.syncGscApi(28),
+    mutationFn: () => api.syncGscApi(daysWindow),
     onSuccess: (res) => {
       setSyncError(null);
       setSyncMessage(
-        `Synced ${res.rows_ingested.toLocaleString()} Search Console rows (${res.pages_fetched} API page(s)) from ${res.site_url}.`
+        `Synced ${res.rows_ingested.toLocaleString()} Search Console rows (${res.distinct_queries.toLocaleString()} queries, ${res.distinct_pages.toLocaleString()} pages across ${res.pages_fetched} API page(s)) from ${res.site_url} (${res.start_date} → ${res.end_date}).`
       );
       qc.invalidateQueries();
     },
@@ -82,77 +67,83 @@ export function OpportunitiesSyncTab({
 
   return (
     <div className="space-y-6">
-      {/* Data Sync Card */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-          <div className="flex items-center justify-between">
+      {/* Live Google Search Console API Sync Card */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
             <div className="text-sm font-semibold text-white flex items-center gap-2">
-              <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
-              Option A: Upload Search Console CSV / ZIP (Zero Auth)
+              <RefreshCw className="w-4 h-4 text-indigo-400" />
+              Google Search Console API Sync (`date × query × page`)
             </div>
-            <span className="text-[11px] text-slate-400">
-              {status.gsc_row_count.toLocaleString()} rows · {status.gsc_data_mode.replaceAll("_", " ")}
-            </span>
+            <p className="text-xs text-slate-400 leading-relaxed max-w-3xl">
+              Pulls granular daily `date × query × page` rows directly from the Search Console `searchAnalytics/query` endpoint (`25,000` rows per page via `startRow`, up to `100,000` rows) to power impression-weighted positions, page-level AI citation joins, and position-controlled CTR cannibalization alerts.
+            </p>
           </div>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            Accepts either a combined `date,query,page,clicks,impressions,ctr,position` CSV (enables CTR cannibalization + page attribution, e.g. `sample_data/sample_gsc_export.csv`) or a native GSC UI `.zip` export (replaces prior aggregate query/page snapshots cleanly).
-          </p>
-          <div>
-            <input
-              ref={fileRef}
-              type="file"
-              accept=".csv,.zip"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) uploadMut.mutate(f);
-                e.target.value = "";
-              }}
-            />
-            <button
-              disabled={uploadMut.isPending}
-              onClick={() => fileRef.current?.click()}
-              className="px-4 py-2 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white"
+
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] text-slate-400 font-mono">
+              {status.gsc_row_count.toLocaleString()} rows stored
+            </span>
+            <span
+              className={`inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-md border ${
+                status.gsc_api_configured
+                  ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
+                  : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+              }`}
             >
-              {uploadMut.isPending ? "Importing..." : "Choose GSC .csv or .zip"}
-            </button>
+              {status.gsc_api_configured ? (
+                <>
+                  <CheckCircle2 className="w-3 h-3" /> Service Account Ready
+                </>
+              ) : (
+                <>
+                  <KeyRound className="w-3 h-3" /> Credentials Needed
+                </>
+              )}
+            </span>
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="text-sm font-semibold text-white flex items-center gap-2">
-              <RefreshCw className="w-4 h-4 text-indigo-400" />
-              Option B: Live Google Search Console API Sync
+        {!status.gsc_api_configured && (
+          <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 text-xs text-slate-300 space-y-1">
+            <div className="font-medium text-slate-200">
+              One-Time Search Console API Setup:
             </div>
-            <span
-              className={`text-[11px] px-2 py-0.5 rounded ${
-                status.gsc_api_configured
-                  ? "bg-emerald-500/15 text-emerald-300"
-                  : "bg-slate-800 text-slate-500"
-              }`}
-            >
-              {status.gsc_api_configured ? "Service Account Ready" : "Optional"}
-            </span>
+            <ol className="list-decimal pl-4 space-y-0.5 text-slate-400">
+              <li>Enable the <strong>Google Search Console API</strong> in Google Cloud Console and create a Service Account JSON key.</li>
+              <li>Add the service account&apos;s `client_email` as a <strong>Restricted</strong> user in <strong>Search Console &rarr; Settings &rarr; Users and permissions</strong>.</li>
+              <li>Set `GOOGLE_APPLICATION_CREDENTIALS=/path/to/key.json` locally (or `GOOGLE_SERVICE_ACCOUNT_JSON` in Railway).</li>
+            </ol>
           </div>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            Paginates up to 100,000 daily `date × query × page` rows (`25,000` per page via `startRow`) over the last 28 days so impression-weighted positions and CTR deltas stay accurate.
-          </p>
-          <div className="flex items-center gap-2">
-            <button
-              disabled={!status.gsc_api_configured || !brand.gsc_site_url || apiSyncMut.isPending}
-              onClick={() => apiSyncMut.mutate()}
-              className="px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white"
-            >
-              {apiSyncMut.isPending ? "Syncing 28d..." : `Sync ${brand.gsc_site_url || "GSC API"}`}
-            </button>
-            <button
-              onClick={onEditBrand}
-              className="px-3 py-2 text-xs rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800"
-            >
-              Set Property URL
-            </button>
-          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <select
+            value={daysWindow}
+            onChange={(e) => setDaysWindow(Number(e.target.value))}
+            className="px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-800 text-slate-200"
+          >
+            <option value={14}>Last 14 days</option>
+            <option value={28}>Last 28 days</option>
+            <option value={90}>Last 90 days</option>
+          </select>
+
+          <button
+            disabled={!status.gsc_api_configured || !brand.gsc_site_url || apiSyncMut.isPending}
+            onClick={() => apiSyncMut.mutate()}
+            className="px-4 py-2 text-xs font-medium rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white"
+          >
+            {apiSyncMut.isPending
+              ? `Syncing ${daysWindow}d...`
+              : `Sync ${brand.gsc_site_url || "Search Console API"}`}
+          </button>
+
+          <button
+            onClick={onEditBrand}
+            className="px-3 py-2 text-xs rounded-lg border border-slate-700 text-slate-300 hover:bg-slate-800"
+          >
+            {brand.gsc_site_url ? `Property: ${brand.gsc_site_url}` : "Select GSC Property"}
+          </button>
         </div>
       </div>
 
@@ -182,7 +173,7 @@ export function OpportunitiesSyncTab({
           <div className="p-8 text-xs text-slate-500">Computing opportunities...</div>
         ) : opportunities.length === 0 ? (
           <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-8 text-center text-xs text-slate-400">
-            Import Search Console data and run prompts across AI Overviews, AI Mode &amp; OpenAI Web Search to surface prioritized opportunities.
+            Sync Google Search Console via the API above (or click Load Demo Project) and run prompts across AI Overviews, AI Mode &amp; OpenAI Web Search to surface prioritized opportunities.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

@@ -1,22 +1,38 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any
 
 from app.db import get_conn, init_db, save_brand_profile
-from app.gsc import ingest_gsc_upload
-from app.scorer import score_surface_response
+from app.scorer import canonicalize_url, score_surface_response
+
+DEMO_GSC_ROWS = [
+    ("2026-11-01", "technical seo audit checklist", "https://acme-seo.io/guides/technical-seo-audit", 98, 1240, 0.0790, 3.2),
+    ("2026-11-18", "technical seo audit checklist", "https://acme-seo.io/guides/technical-seo-audit", 54, 1320, 0.0409, 3.1),
+    ("2026-11-01", "how to track ai overviews in search console", "https://acme-seo.io/blog/track-ai-overviews-gsc", 94, 1510, 0.0623, 2.8),
+    ("2026-11-18", "how to track ai overviews in search console", "https://acme-seo.io/blog/track-ai-overviews-gsc", 47, 1690, 0.0278, 2.7),
+    ("2026-11-01", "best enterprise seo crawler tools", "https://acme-seo.io/comparisons/enterprise-seo-crawlers", 31, 940, 0.0330, 6.4),
+    ("2026-11-18", "best enterprise seo crawler tools", "https://acme-seo.io/comparisons/enterprise-seo-crawlers", 35, 1020, 0.0343, 6.1),
+    ("2026-11-01", "log file analysis for seo", "https://acme-seo.io/features/log-file-analyzer", 64, 860, 0.0744, 4.5),
+    ("2026-11-18", "log file analysis for seo", "https://acme-seo.io/features/log-file-analyzer", 69, 915, 0.0754, 4.2),
+    ("2026-11-01", "javascript rendering seo issues", "https://acme-seo.io/guides/javascript-seo-rendering", 118, 1820, 0.0648, 2.4),
+    ("2026-11-18", "javascript rendering seo issues", "https://acme-seo.io/guides/javascript-seo-rendering", 116, 1910, 0.0607, 2.3),
+    ("2026-11-01", "internal linking optimization tool", "https://acme-seo.io/features/internal-link-graph", 26, 730, 0.0356, 7.8),
+    ("2026-11-18", "internal linking optimization tool", "https://acme-seo.io/features/internal-link-graph", 29, 810, 0.0358, 7.4),
+    ("2026-11-01", "programmatic seo internal linking", "https://acme-seo.io/guides/programmatic-seo-architecture", 52, 1150, 0.0452, 5.1),
+    ("2026-11-18", "programmatic seo internal linking", "https://acme-seo.io/guides/programmatic-seo-architecture", 26, 1240, 0.0210, 5.0),
+    ("2026-11-01", "screaming frog alternatives cloud crawler", "https://acme-seo.io/comparisons/enterprise-seo-crawlers", 21, 640, 0.0328, 8.2),
+    ("2026-11-18", "screaming frog alternatives cloud crawler", "https://acme-seo.io/comparisons/enterprise-seo-crawlers", 25, 695, 0.0360, 7.9),
+]
 
 
 def load_demo_project() -> dict[str, Any]:
-    """Loads a realistic SEO SaaS demo brand, GSC dataset, SERP keyword signals, and 3-surface prompt runs."""
+    """Loads a realistic SEO SaaS demo brand, GSC API-shaped dataset, SERP keyword signals, and 3-surface prompt runs."""
     init_db()
     with get_conn() as conn:
         conn.execute("DELETE FROM prompt_runs")
         conn.execute("DELETE FROM prompts")
         conn.execute("DELETE FROM gsc_rows")
-        conn.execute("DELETE FROM gsc_page_snapshots")
         conn.execute("DELETE FROM keyword_signals")
 
     brand = save_brand_profile(
@@ -35,10 +51,6 @@ def load_demo_project() -> dict[str, Any]:
             "hl": "en",
         }
     )
-
-    sample_csv = Path(__file__).resolve().parents[2] / "sample_data" / "sample_gsc_export.csv"
-    if sample_csv.is_file():
-        ingest_gsc_upload(sample_csv.read_bytes(), sample_csv.name)
 
     demo_signals = [
         (
@@ -103,6 +115,19 @@ def load_demo_project() -> dict[str, Any]:
     ]
 
     with get_conn() as conn:
+        conn.executemany(
+            """
+            INSERT INTO gsc_rows (
+                date, query, normalized_query, page_url, canonical_url,
+                clicks, impressions, ctr, position
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (dt, q, q.lower(), url, canonicalize_url(url), clicks, imps, ctr, pos)
+                for dt, q, url, clicks, imps, ctr, pos in DEMO_GSC_ROWS
+            ],
+        )
         conn.executemany(
             """
             INSERT INTO keyword_signals (
@@ -226,7 +251,7 @@ def load_demo_project() -> dict[str, Any]:
                     "md": (
                         "Google records AI Overview clicks and impressions inside the regular **Web** search type in Search Console rather than breaking them out separately.\n\n"
                         "Practical workflow (detailed in guides from **Acme SEO Cloud** and Search Engine Land):\n"
-                        "1. Export query + page daily metrics and flag queries where impressions hold steady at stable position while CTR drops >20%.\n"
+                        "1. Sync `date × query × page` metrics via the Search Console API and flag queries where impressions hold steady at stable position while CTR drops >20%.\n"
                         "2. Check whether those queries trigger an AI Overview and whether your URL is cited in the reference cards."
                     ),
                     "citations": [
