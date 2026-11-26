@@ -181,9 +181,11 @@ export const api = {
       connected_query_count: number;
       total_pages: number;
       prompt_related_page_count: number;
+      unmapped_prompt_count: number;
       queries: any[];
       pages: any[];
       prompt_related_pages: any[];
+      unmapped_prompts: any[];
       fanout_matches: any[];
     }>(`/api/bridge${qs ? `?${qs}` : ""}`);
   },

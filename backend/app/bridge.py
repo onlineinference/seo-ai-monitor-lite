@@ -360,6 +360,7 @@ class _GscMatchIndex:
         best_idx: int | None = None
         best_score = 0.0
         best_method = "token"
+        t_vec = self.vec_map.get(norm)
 
         # 1. Inverted token overlap over candidate GSC queries sharing >= 1 content token
         t_toks = _content_tokens(norm)
@@ -371,12 +372,21 @@ class _GscMatchIndex:
         for q_idx in cand_indices:
             tok_sim = _token_similarity_sets(t_toks, self.tokens_by_idx[q_idx])
             if tok_sim >= min_token_score and tok_sim > best_score:
+                # If both strings have semantic embeddings, veto noisy lexical overlaps
+                # (e.g. "kayak paddleboard rentals" vs "outer banks rentals" house rentals)
+                if t_vec is not None:
+                    g_vec = self.vec_map.get(self.gsc_queries[q_idx]["normalized_query"])
+                    if (
+                        g_vec is not None
+                        and g_vec.shape[0] == t_vec.shape[0]
+                        and float(np.dot(g_vec, t_vec)) < 0.70
+                    ):
+                        continue
                 best_score = tok_sim
                 best_idx = q_idx
                 best_method = "token"
 
         # 2. Vectorized unit-cosine similarity across embedded GSC queries
-        t_vec = self.vec_map.get(norm)
         if (
             t_vec is not None
             and self.emb_matrix is not None
@@ -619,7 +629,23 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
     matcher = _GscMatchIndex(gsc_queries, vec_map)
     latest_map = _latest_runs_by_prompt()
 
+    brand = get_brand_profile()
+    brand_phrases = [
+        p.strip().lower()
+        for p in [brand.get("name", ""), *(brand.get("aliases") or [])]
+        if p and len(p.strip()) >= 3
+    ]
+
     with get_conn() as conn:
+        distinct_dates = [
+            str(r["date"])
+            for r in conn.execute("SELECT DISTINCT date FROM gsc_rows ORDER BY date ASC").fetchall()
+        ]
+        mid_date = (
+            distinct_dates[len(distinct_dates) // 2 - 1]
+            if len(distinct_dates) >= 2
+            else ""
+        )
         prompt_rows = conn.execute("SELECT * FROM prompts ORDER BY id DESC").fetchall()
         page_rows = conn.execute(
             """
@@ -630,12 +656,22 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
                 COALESCE(
                     SUM(position * impressions) / NULLIF(SUM(impressions), 0),
                     AVG(position)
-                ) AS avg_position
+                ) AS avg_position,
+                SUM(CASE WHEN ? != '' AND date <= ? THEN clicks ELSE 0 END) AS prev_clicks,
+                SUM(CASE WHEN ? != '' AND date <= ? THEN impressions ELSE 0 END) AS prev_imps,
+                SUM(CASE WHEN ? != '' AND date > ? THEN clicks ELSE 0 END) AS curr_clicks,
+                SUM(CASE WHEN ? != '' AND date > ? THEN impressions ELSE 0 END) AS curr_imps
             FROM gsc_rows
             WHERE canonical_url != ''
             GROUP BY canonical_url
             ORDER BY impressions DESC
-            """
+            """,
+            (
+                mid_date, mid_date,
+                mid_date, mid_date,
+                mid_date, mid_date,
+                mid_date, mid_date,
+            ),
         ).fetchall()
 
     prompt_meta_by_id: dict[int, dict[str, Any]] = {}
@@ -748,18 +784,31 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
         item["is_ai_connected"] = bool(mapped_p or mapped_f)
         enriched_queries.append(item)
 
-    # Roll up GSC Landing Pages with all connected GSC Search Queries + Monitored Prompts
+    gsc_by_norm = {g["normalized_query"]: g for g in gsc_queries}
+    connected_prompt_ids_across_pages: set[int] = set()
+
+    # Roll up GSC Landing Pages with all connected GSC Search Queries, Prompts & Fan-Outs
     pages: list[dict[str, Any]] = []
     for pr in page_rows:
         cu = str(pr["canonical_url"])
         page_gsc_qs = queries_by_page.get(cu, [])
         top_q = page_gsc_qs[0]["query"] if page_gsc_qs else ""
 
+        path_part = cu.split("://", 1)[-1].split("/", 1)
+        leaf_segment = path_part[1].strip("/").split("/")[-1] if len(path_part) > 1 and path_part[1].strip("/") else ""
+        leaf_tokens = {
+            t for t in re.findall(r"[a-z0-9]+", leaf_segment.lower())
+            if len(t) > 2 and t not in STOPWORDS
+        }
+
         # Aggregate prompt connections to this page across all 4 signals:
         # 1) GSC query matched to tracked prompt, 2) GSC query matched to AI fan-out,
         # 3) Direct AI citation of this URL, 4) Organic Top-10 appearance on prompt SERP check
         prompt_links: dict[int, dict[str, Any]] = {}
         related_gsc_queries: list[dict[str, Any]] = []
+        enriched_page_queries: list[dict[str, Any]] = []
+        page_fanouts_map: dict[tuple[str, int], dict[str, Any]] = {}
+        aio_query_count = 0
 
         def _ensure_plink(
             pid: int, links: dict[int, dict[str, Any]] = prompt_links
@@ -781,21 +830,54 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
 
         for pq in page_gsc_qs:
             nq = pq["normalized_query"]
-            mp_list = prompts_by_gsc.get(nq, [])
-            mf_list = fanouts_by_gsc.get(nq, [])
-            if not mp_list and not mf_list:
+            g_meta = gsc_by_norm.get(nq)
+            if g_meta and g_meta.get("has_ai_overview"):
+                aio_query_count += 1
+
+            q_top_page = g_meta["top_page"] if g_meta else ""
+            q_total_imps = max(1, int(g_meta["impressions"])) if g_meta else max(1, pq["impressions"])
+            imp_share = pq["impressions"] / q_total_imps
+
+            # Filter out Google sitelink bleed from pure brand navigational queries on subpages
+            is_brand_sitelink_bleed = (
+                cu != q_top_page
+                and bool(leaf_tokens)
+                and any(bp in nq for bp in brand_phrases)
+                and not bool(leaf_tokens & _content_tokens(nq))
+            )
+            is_stray_bleed = (
+                cu != q_top_page
+                and imp_share < 0.04
+                and pq["impressions"] < 30
+            )
+
+            mp_list = [] if (is_brand_sitelink_bleed or is_stray_bleed) else prompts_by_gsc.get(nq, [])
+            mf_list = [] if (is_brand_sitelink_bleed or is_stray_bleed) else fanouts_by_gsc.get(nq, [])
+            is_q_connected = bool(mp_list or mf_list)
+
+            q_entry = {
+                "query": pq["query"],
+                "clicks": pq["clicks"],
+                "impressions": pq["impressions"],
+                "ctr": round(pq["clicks"] / pq["impressions"], 4) if pq["impressions"] > 0 else 0.0,
+                "avg_position": pq["avg_position"],
+                "site_ctr_delta_pct": g_meta.get("ctr_delta_pct") if g_meta else None,
+                "has_ai_overview": g_meta.get("has_ai_overview") if g_meta else None,
+                "aio_brand_cited": g_meta.get("aio_brand_cited") if g_meta else None,
+                "aio_brand_mentioned": g_meta.get("aio_brand_mentioned") if g_meta else None,
+                "brand_organic_position": g_meta.get("brand_organic_position") if g_meta else None,
+                "paa_questions": (g_meta.get("paa_questions") or [])[:4] if g_meta else [],
+                "autocomplete": (g_meta.get("autocomplete") or [])[:6] if g_meta else [],
+                "prompt_count": len(mp_list),
+                "fanout_count": len(mf_list),
+                "is_ai_connected": is_q_connected,
+            }
+            enriched_page_queries.append(q_entry)
+
+            if not is_q_connected:
                 continue
 
-            related_gsc_queries.append(
-                {
-                    "query": pq["query"],
-                    "clicks": pq["clicks"],
-                    "impressions": pq["impressions"],
-                    "avg_position": pq["avg_position"],
-                    "prompt_count": len(mp_list),
-                    "fanout_count": len(mf_list),
-                }
-            )
+            related_gsc_queries.append(q_entry)
             for mp in mp_list:
                 pl = _ensure_plink(mp["prompt_id"])
                 if pl:
@@ -807,6 +889,12 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
                     pl["via"].add("fanout")
                     pl["matched_queries"].add(pq["query"])
                     pl["fanout_queries"].add(mf["fanout_query"])
+                fkey = (mf["fanout_query"], mf["prompt_id"])
+                if fkey not in page_fanouts_map:
+                    page_fanouts_map[fkey] = {
+                        **mf,
+                        "matched_gsc_query": pq["query"],
+                    }
 
         for pid, c_surfaces in cited_prompts_by_url.get(cu, {}).items():
             pl = _ensure_plink(pid)
@@ -818,42 +906,83 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
             if pl:
                 pl["via"].add("serp_organic")
 
-        serialized_prompts = [
-            {
-                "prompt_id": pl["prompt_id"],
-                "prompt_text": pl["prompt_text"],
-                "intent_type": pl["intent_type"],
-                "surfaces": pl["surfaces"],
-                "via": sorted(pl["via"]),
-                "matched_queries": sorted(pl["matched_queries"])[:5],
-                "fanout_queries": sorted(pl["fanout_queries"])[:5],
-            }
-            for pl in prompt_links.values()
-        ]
+        def _prompt_priority(item: dict[str, Any]) -> tuple[int, int, int, int]:
+            v = item["via"]
+            return (
+                1 if any(x.startswith("cited:") for x in v) else 0,
+                1 if "gsc_query" in v else 0,
+                1 if "serp_organic" in v else 0,
+                len(item["matched_queries"]),
+            )
+
+        serialized_prompts = sorted(
+            [
+                {
+                    "prompt_id": pl["prompt_id"],
+                    "prompt_text": pl["prompt_text"],
+                    "intent_type": pl["intent_type"],
+                    "surfaces": pl["surfaces"],
+                    "via": sorted(pl["via"]),
+                    "matched_queries": sorted(pl["matched_queries"])[:5],
+                    "fanout_queries": sorted(pl["fanout_queries"])[:5],
+                }
+                for pl in prompt_links.values()
+            ],
+            key=_prompt_priority,
+            reverse=True,
+        )
+        for sp in serialized_prompts:
+            connected_prompt_ids_across_pages.add(sp["prompt_id"])
+
+        # Put AI-connected GSC queries first, followed by highest-impression queries on this page
+        ordered_page_queries = sorted(
+            enriched_page_queries,
+            key=lambda q: (1 if q["is_ai_connected"] else 0, q["impressions"]),
+            reverse=True,
+        )
+        page_fanout_list = list(page_fanouts_map.values())
 
         surfaces_citing = sorted(citations_by_url.get(cu, set()))
         is_prompt_related = bool(serialized_prompts or surfaces_citing)
 
         if needle:
-            q_match = any(needle in pq["normalized_query"] for pq in page_gsc_qs[:15])
+            q_match = any(needle in pq["normalized_query"] for pq in page_gsc_qs[:30])
             p_match = any(needle in sp["prompt_text"].lower() for sp in serialized_prompts)
-            if needle not in cu.lower() and not q_match and not p_match:
+            f_match = any(needle in fd["fanout_query"].lower() for fd in page_fanout_list)
+            if needle not in cu.lower() and not q_match and not p_match and not f_match:
                 continue
 
         clicks = int(pr["clicks"] or 0)
         imps = int(pr["impressions"] or 0)
+        prev_imps = int(pr["prev_imps"] or 0)
+        curr_imps = int(pr["curr_imps"] or 0)
+        prev_ctr = (int(pr["prev_clicks"] or 0) / prev_imps) if prev_imps > 0 else None
+        curr_ctr = (int(pr["curr_clicks"] or 0) / curr_imps) if curr_imps > 0 else None
+        page_ctr_delta_pct = (
+            round(((curr_ctr - prev_ctr) / prev_ctr) * 100.0, 1)
+            if (prev_ctr and prev_ctr > 0 and curr_ctr is not None and prev_imps >= 50 and curr_imps >= 50)
+            else None
+        )
+
         pages.append(
             {
                 "canonical_url": cu,
                 "top_query": top_q,
                 "top_gsc_queries": page_gsc_qs[:8],
-                "related_gsc_queries": related_gsc_queries[:12],
-                "related_prompts": serialized_prompts[:25],
+                "page_queries": ordered_page_queries[:25],
+                "total_query_count": len(page_gsc_qs),
+                "connected_query_count": len(related_gsc_queries),
+                "aio_query_count": aio_query_count,
+                "related_gsc_queries": related_gsc_queries[:20],
+                "related_prompts": serialized_prompts[:40],
                 "related_prompt_count": len(serialized_prompts),
+                "fanout_details": page_fanout_list[:30],
+                "fanout_hit_count": len(page_fanout_list),
                 "is_prompt_related": is_prompt_related,
                 "clicks": clicks,
                 "impressions": imps,
                 "ctr": round(clicks / imps, 4) if imps > 0 else 0.0,
+                "ctr_delta_pct": page_ctr_delta_pct,
                 "avg_position": round(float(pr["avg_position"] or 0.0), 1),
                 "cited_in_surfaces": surfaces_citing,
                 "total_ai_citations": citation_count_by_url.get(cu, 0),
@@ -863,15 +992,23 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
 
     prompt_related_pages = sorted(
         [p for p in pages if p["is_prompt_related"]],
-        key=lambda p: (p["related_prompt_count"], p["impressions"]),
+        key=lambda p: (p["impressions"], p["related_prompt_count"]),
         reverse=True,
     )
+
+    unmapped_prompts = [
+        meta
+        for pid, meta in prompt_meta_by_id.items()
+        if pid not in connected_prompt_ids_across_pages
+        and (not needle or needle in meta["prompt_text"].lower())
+    ]
 
     return {
         "data_mode": data_mode,
         "queries": enriched_queries,
         "pages": pages,
         "prompt_related_pages": prompt_related_pages,
+        "unmapped_prompts": unmapped_prompts,
         "fanout_matches": fanout_matches,
     }
 
@@ -891,9 +1028,11 @@ def get_keyword_bridge(
         "connected_query_count": len(connected_queries),
         "total_pages": len(full["pages"]),
         "prompt_related_page_count": len(full["prompt_related_pages"]),
+        "unmapped_prompt_count": len(full["unmapped_prompts"]),
         "queries": target_queries[:limit],
         "pages": full["pages"][:limit],
         "prompt_related_pages": full["prompt_related_pages"][:limit],
+        "unmapped_prompts": full["unmapped_prompts"][:100],
         "fanout_matches": full["fanout_matches"],
     }
 
