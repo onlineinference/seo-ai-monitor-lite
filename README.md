@@ -65,6 +65,29 @@ Open `http://localhost:5173`.
 
 ---
 
+## Connecting via MCP (Cursor & Claude Code)
+
+Every local or cloud instance automatically mounts a stateless Streamable HTTP **MCP server at `/mcp`** (protected by `APP_PASSWORD` when set). Add it to `~/.cursor/mcp.json` to let Cursor or Claude pull Search Console rows, inspect CTR cannibalization, and run live prompt checks directly from chat:
+
+```json
+{
+  "mcpServers": {
+    "seo-ai-monitor": {
+      "url": "https://<your-railway-domain>.up.railway.app/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_APP_PASSWORD>"
+      }
+    }
+  }
+}
+```
+
+*(For local use without `APP_PASSWORD`, point `"url"` to `"http://localhost:8000/mcp"` and omit `"headers"`.)*
+
+Exposed MCP tools: `sync_search_console`, `get_search_console_bridge`, `enrich_gsc_keyword_signals`, `get_seo_ai_opportunities`, `list_tracked_prompts`, `generate_prompts_from_gsc`, `run_live_prompt_check`, `get_brand_and_status`, and `configure_brand`.
+
+---
+
 ## Deploying to the Cloud (5 Minutes)
 
 This repo packages both the compiled React SPA and FastAPI into a **single multi-stage `Dockerfile`** (`--workers 1` for SQLite WAL + scan-job lock safety), auto-detects persistent volumes, and **fails closed** in cloud environments if `APP_PASSWORD` is omitted so you can never accidentally expose paid API keys on a public URL.

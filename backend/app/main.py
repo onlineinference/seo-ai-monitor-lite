@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import time
 import uuid
-from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,8 +19,20 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from fastmcp.utilities.lifespan import combine_lifespans
 from pydantic import BaseModel, Field
+from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.auth import (
+    AUTH_MAX_FAILURES_PER_MINUTE,
+    auth_failures_by_ip,
+    check_auth_rate_limit,
+    client_ip,
+    extract_token,
+    record_auth_failure,
+    safe_passcode_match,
+    verify_passcode,
+)
 from app.bridge import (
     compute_opportunities,
     ensure_semantic_embeddings,
@@ -39,6 +49,7 @@ from app.gsc import (
     list_gsc_sites,
     sync_gsc_api,
 )
+from app.mcp_server import build_mcp_http_app
 from app.surfaces import (
     SURFACE_RUNNERS,
     available_surfaces,
@@ -46,13 +57,29 @@ from app.surfaces import (
     run_and_save_prompt_surfaces,
 )
 
-AUTH_MAX_FAILURES_PER_MINUTE = 10
-_auth_failures_by_ip: dict[str, deque[float]] = {}
+# Re-export for backwards-compatible test access
+_auth_failures_by_ip = auth_failures_by_ip
+_safe_passcode_match = safe_passcode_match
+_ = AUTH_MAX_FAILURES_PER_MINUTE
 
 _scan_lock = asyncio.Lock()
 _jobs: dict[str, dict[str, Any]] = {}
 _current_job_id: str | None = None
 _active_tasks: set[asyncio.Task[Any]] = set()
+
+mcp_app = build_mcp_http_app()
+
+
+class _MCPPathNormalizeMiddleware:
+    """Rewrites exact '/mcp' to '/mcp/' in-process so reverse proxies never emit a 307 redirect."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["path"] == "/mcp":
+            scope = {**scope, "path": "/mcp/"}
+        await self.app(scope, receive, send)
 
 
 def _find_static_dist() -> Path | None:
@@ -64,91 +91,21 @@ def _find_static_dist() -> Path | None:
     return None
 
 
-def _client_ip(request: Request) -> str:
-    xff = request.headers.get("x-forwarded-for", "")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
-
-
-def _check_auth_rate_limit(ip: str) -> None:
-    now = time.monotonic()
-    bucket = _auth_failures_by_ip.get(ip)
-    if not bucket:
-        return
-    while bucket and (now - bucket[0]) > 60.0:
-        bucket.popleft()
-    if len(bucket) >= AUTH_MAX_FAILURES_PER_MINUTE:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many failed passcode attempts. Wait 60 seconds and try again.",
-        )
-
-
-def _record_auth_failure(ip: str) -> None:
-    now = time.monotonic()
-    bucket = _auth_failures_by_ip.setdefault(ip, deque())
-    while bucket and (now - bucket[0]) > 60.0:
-        bucket.popleft()
-    bucket.append(now)
-
-
-def _extract_token(x_app_password: str | None, authorization: str | None) -> str:
-    if x_app_password:
-        return x_app_password.strip()
-    if authorization and authorization.lower().startswith("bearer "):
-        return authorization[7:].strip()
-    return ""
-
-
-def _safe_passcode_match(provided: str, expected: str) -> bool:
-    """UTF-8 byte digest comparison (never raises TypeError on non-ASCII characters)."""
-    if not provided or not expected:
-        return False
-    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
-
-
-async def verify_passcode(
-    request: Request,
-    x_app_password: Annotated[str | None, Header()] = None,
-    authorization: Annotated[str | None, Header()] = None,
-) -> None:
-    s = get_settings()
-    if s.cloud_missing_password:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=(
-                "Cloud deployment detected without APP_PASSWORD. Set APP_PASSWORD in your "
-                "service environment variables to unlock this instance and protect your API credits."
-            ),
-        )
-    expected = s.app_password.strip()
-    if not expected:
-        return
-
-    ip = _client_ip(request)
-    _check_auth_rate_limit(ip)
-
-    provided = _extract_token(x_app_password, authorization)
-    if not _safe_passcode_match(provided, expected):
-        _record_auth_failure(ip)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Passcode required. Enter APP_PASSWORD to access this cloud instance.",
-        )
-
-
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def api_lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
     yield
 
 
+lifespan = combine_lifespans(api_lifespan, mcp_app.lifespan)
+
 app = FastAPI(
     title="SEO + AI Prompt Monitor (Lite)",
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
+
+app.add_middleware(_MCPPathNormalizeMiddleware)
 
 settings = get_settings()
 origins = (
@@ -230,15 +187,19 @@ async def auth_check(
     if not expected:
         return {"auth_required": False, "authenticated": True, "cloud_misconfigured": False}
 
-    ip = _client_ip(request)
-    _check_auth_rate_limit(ip)
-    provided = _extract_token(x_app_password, authorization)
+    ip = client_ip(request)
+    if not check_auth_rate_limit(ip):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed passcode attempts. Wait 60 seconds and try again.",
+        )
+    provided = extract_token(x_app_password, authorization)
     if not provided:
         return {"auth_required": True, "authenticated": False, "cloud_misconfigured": False}
 
-    ok = _safe_passcode_match(provided, expected)
+    ok = safe_passcode_match(provided, expected)
     if not ok:
-        _record_auth_failure(ip)
+        record_auth_failure(ip)
     return {"auth_required": True, "authenticated": ok, "cloud_misconfigured": False}
 
 
@@ -260,6 +221,7 @@ async def api_status() -> dict[str, Any]:
         "prompt_count": int(prompt_cnt),
         "persistent_volume": s.using_persistent_volume,
         "auth_enabled": bool(s.app_password.strip()),
+        "mcp_endpoint": "/mcp",
     }
 
 
@@ -525,7 +487,10 @@ async def scheduled_cron_run(payload: CronRunPayload | None = None) -> dict[str,
     )
 
 
-# Serve compiled React SPA in production/Docker so 1 cloud container hosts both UI + API
+# Mount Streamable HTTP MCP server BEFORE SPA catch-all route
+app.mount("/mcp", mcp_app)
+
+# Serve compiled React SPA in production/Docker so 1 cloud container hosts UI + API + /mcp
 _static_dir = _find_static_dist()
 if _static_dir is not None:
     _assets_dir = _static_dir / "assets"

@@ -327,3 +327,60 @@ async def test_end_to_end_demo_weighted_position_and_cannibalization(
             assert "suspected_zero_click_drop" in opp_types
             assert "striking_distance_fanout" in opp_types
             assert canonicalize_url("http://www.Example.com/test/?utm_medium=cpc") == "https://example.com/test"
+
+
+@pytest.mark.asyncio
+async def test_mcp_streamable_http_auth_and_tool_calls_without_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "mcp.db"))
+    monkeypatch.setattr(settings, "railway_environment", "production")
+    monkeypatch.setattr(settings, "app_password", "mcp-secret-token")
+    main_mod._auth_failures_by_ip.clear()
+
+    mcp_headers = {
+        "Accept": "application/json, text/event-stream",
+        "Authorization": "Bearer mcp-secret-token",
+    }
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="https://app.example.com", follow_redirects=False
+        ) as client:
+            # 1. Missing token rejected with 401 (no 307 redirect)
+            unauth = await client.post(
+                "/mcp",
+                headers={"Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+            assert unauth.status_code == 401
+
+            # 2. Seed demo data and list MCP tools directly on /mcp (200 OK, zero redirect)
+            await client.post("/api/demo/load", headers={"Authorization": "Bearer mcp-secret-token"})
+            tools_resp = await client.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            )
+            assert tools_resp.status_code == 200
+            tool_names = {t["name"] for t in tools_resp.json()["result"]["tools"]}
+            assert "sync_search_console" in tool_names
+            assert "get_search_console_bridge" in tool_names
+            assert "get_seo_ai_opportunities" in tool_names
+
+            # 3. Call get_search_console_bridge over MCP JSON-RPC
+            call_resp = await client.post(
+                "/mcp",
+                headers=mcp_headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "get_search_console_bridge", "arguments": {"limit": 5}},
+                },
+            )
+            assert call_resp.status_code == 200
+            assert call_resp.json()["result"]["isError"] is False
+            assert "technical seo audit checklist" in str(call_resp.json()["result"])
