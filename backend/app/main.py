@@ -461,8 +461,11 @@ async def trigger_gsc_sync(days: int = 28) -> dict[str, Any]:
 
 
 @app.get("/api/bridge", dependencies=[Depends(verify_passcode)])
-async def bridge_view(search: str | None = None) -> dict[str, Any]:
-    return get_keyword_bridge(search=search)
+async def bridge_view(
+    search: str | None = None,
+    only_connected: bool = False,
+) -> dict[str, Any]:
+    return get_keyword_bridge(search=search, only_connected=only_connected)
 
 
 @app.post("/api/keywords/enrich", dependencies=[Depends(verify_passcode)])

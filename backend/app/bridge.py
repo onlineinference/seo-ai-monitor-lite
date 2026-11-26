@@ -21,6 +21,7 @@ STOPWORDS = {
 
 CANNIBALIZATION_MIN_IMPRESSIONS = 100
 CANNIBALIZATION_MAX_POS_SLIP = 1.5
+VALID_INTENTS = {"evaluation", "comparison", "best_for", "implementation"}
 
 
 def _content_tokens(text: str) -> set[str]:
@@ -29,19 +30,24 @@ def _content_tokens(text: str) -> set[str]:
     return filtered or set(words)
 
 
-def _token_similarity(a: str, b: str) -> float:
-    ta, tb = _content_tokens(a), _content_tokens(b)
+def _token_similarity_sets(ta: set[str], tb: set[str]) -> float:
     if not ta or not tb:
         return 0.0
     inter = len(ta & tb)
+    if inter == 0:
+        return 0.0
     union = len(ta | tb)
     jaccard = inter / union if union else 0.0
     containment = inter / min(len(ta), len(tb))
     return round(0.55 * jaccard + 0.45 * containment, 4)
 
 
+def _token_similarity(a: str, b: str) -> float:
+    return _token_similarity_sets(_content_tokens(a), _content_tokens(b))
+
+
 def _load_embedding_vectors() -> dict[str, np.ndarray]:
-    """Loads cached float32 vectors from text_embeddings in <1ms without JSON parsing."""
+    """Loads cached unit-normalized float32 vectors from text_embeddings in <2ms."""
     with get_conn() as conn:
         rows = conn.execute("SELECT normalized_text, vector_blob FROM text_embeddings").fetchall()
     out: dict[str, np.ndarray] = {}
@@ -55,8 +61,8 @@ def _load_embedding_vectors() -> dict[str, np.ndarray]:
     return out
 
 
-async def ensure_semantic_embeddings(max_gsc_queries: int = 250) -> int:
-    """Embeds top GSC queries + tracked prompts + observed ChatGPT fan-out strings into text_embeddings."""
+async def ensure_semantic_embeddings(max_gsc_queries: int = 500) -> int:
+    """Embeds top GSC queries + tracked prompts + observed web_search fan-out strings into text_embeddings."""
     settings = get_settings()
     if not settings.openai_api_key:
         return 0
@@ -100,7 +106,7 @@ async def ensure_semantic_embeddings(max_gsc_queries: int = 250) -> int:
     if not candidates:
         return 0
 
-    all_items = list(candidates.items())[:1000]
+    all_items = list(candidates.items())[:1200]
     total_inserted = 0
     try:
         client = AsyncOpenAI(api_key=settings.openai_api_key)
@@ -131,13 +137,73 @@ async def ensure_semantic_embeddings(max_gsc_queries: int = 250) -> int:
         return total_inserted
 
 
-def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
+def _load_query_page_pair_maps() -> tuple[
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+]:
+    """Single-pass aggregation of (normalized_query, canonical_url) pairs across gsc_rows."""
+    with get_conn() as conn:
+        pair_rows = conn.execute(
+            """
+            SELECT
+                normalized_query,
+                MAX(query) AS query,
+                canonical_url,
+                SUM(clicks) AS clicks,
+                SUM(impressions) AS impressions,
+                COALESCE(
+                    SUM(position * impressions) / NULLIF(SUM(impressions), 0),
+                    AVG(position)
+                ) AS weighted_pos
+            FROM gsc_rows
+            WHERE canonical_url != ''
+            GROUP BY normalized_query, canonical_url
+            ORDER BY impressions DESC
+            """
+        ).fetchall()
+
+    pages_by_query: dict[str, list[dict[str, Any]]] = {}
+    queries_by_page: dict[str, list[dict[str, Any]]] = {}
+
+    for r in pair_rows:
+        nq = str(r["normalized_query"])
+        q = str(r["query"])
+        cu = str(r["canonical_url"])
+        clicks = int(r["clicks"] or 0)
+        imps = int(r["impressions"] or 0)
+        pos = round(float(r["weighted_pos"] or 0.0), 1)
+
+        pages_by_query.setdefault(nq, []).append(
+            {
+                "canonical_url": cu,
+                "clicks": clicks,
+                "impressions": imps,
+                "avg_position": pos,
+            }
+        )
+        queries_by_page.setdefault(cu, []).append(
+            {
+                "query": q,
+                "normalized_query": nq,
+                "clicks": clicks,
+                "impressions": imps,
+                "avg_position": pos,
+            }
+        )
+
+    return pages_by_query, queries_by_page
+
+
+def _load_aggregated_gsc_queries(
+    pages_by_query: dict[str, list[dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
+    if pages_by_query is None:
+        pages_by_query, _ = _load_query_page_pair_maps()
+
     with get_conn() as conn:
         distinct_dates = [
             str(r["date"])
-            for r in conn.execute(
-                "SELECT DISTINCT date FROM gsc_rows ORDER BY date ASC"
-            ).fetchall()
+            for r in conn.execute("SELECT DISTINCT date FROM gsc_rows ORDER BY date ASC").fetchall()
         ]
         mid_date = (
             distinct_dates[len(distinct_dates) // 2 - 1]
@@ -154,14 +220,6 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
                 SUM(g.impressions) AS impressions,
                 SUM(g.position * g.impressions) / NULLIF(SUM(g.impressions), 0) AS weighted_pos,
                 AVG(g.position) AS fallback_pos,
-                (
-                    SELECT g2.canonical_url
-                    FROM gsc_rows g2
-                    WHERE g2.normalized_query = g.normalized_query AND g2.canonical_url != ''
-                    GROUP BY g2.canonical_url
-                    ORDER BY SUM(g2.impressions) DESC
-                    LIMIT 1
-                ) AS top_page,
                 SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.clicks ELSE 0 END) AS prev_clicks,
                 SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.impressions ELSE 0 END) AS prev_imps,
                 SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.position * g.impressions ELSE 0 END) AS prev_pos_num,
@@ -194,6 +252,7 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
 
     out: list[dict[str, Any]] = []
     for r in rows:
+        nq = str(r["normalized_query"])
         clicks = int(r["clicks"] or 0)
         imps = int(r["impressions"] or 0)
         ctr = round(clicks / imps, 4) if imps > 0 else 0.0
@@ -210,11 +269,15 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
         if prev_ctr and prev_ctr > 0 and curr_ctr is not None and prev_imps >= 20 and curr_imps >= 20:
             ctr_delta_pct = round(((curr_ctr - prev_ctr) / prev_ctr) * 100.0, 1)
 
+        q_pages = pages_by_query.get(nq, [])
+        top_page = q_pages[0]["canonical_url"] if q_pages else ""
+
         out.append(
             {
                 "query": str(r["query"]),
-                "normalized_query": str(r["normalized_query"]),
-                "top_page": str(r["top_page"] or ""),
+                "normalized_query": nq,
+                "top_page": top_page,
+                "gsc_pages": q_pages[:5],
                 "clicks": clicks,
                 "impressions": imps,
                 "ctr": ctr,
@@ -240,6 +303,102 @@ def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
     return out
 
 
+class _GscMatchIndex:
+    """Fast O(1) exact + vectorized embedding + inverted-token matcher across 10k+ GSC queries."""
+
+    def __init__(
+        self,
+        gsc_queries: list[dict[str, Any]],
+        vec_map: dict[str, np.ndarray] | None = None,
+    ) -> None:
+        self.gsc_queries = gsc_queries
+        self.vec_map = vec_map or {}
+        self.exact_map: dict[str, dict[str, Any]] = {}
+        self.tokens_by_idx: list[set[str]] = []
+        self.inv_tokens: dict[str, list[int]] = {}
+
+        emb_rows: list[np.ndarray] = []
+        self.emb_query_indices: list[int] = []
+        dim: int | None = None
+
+        for idx, g in enumerate(gsc_queries):
+            gnorm = g["normalized_query"]
+            if gnorm not in self.exact_map:
+                self.exact_map[gnorm] = g
+            toks = _content_tokens(gnorm)
+            self.tokens_by_idx.append(toks)
+            for tok in toks:
+                self.inv_tokens.setdefault(tok, []).append(idx)
+
+            g_vec = self.vec_map.get(gnorm)
+            if g_vec is not None:
+                if dim is None:
+                    dim = int(g_vec.shape[0])
+                if g_vec.shape[0] == dim:
+                    emb_rows.append(g_vec)
+                    self.emb_query_indices.append(idx)
+
+        self.emb_matrix: np.ndarray | None = (
+            np.vstack(emb_rows) if emb_rows else None
+        )
+
+    def match(
+        self,
+        target_text: str,
+        *,
+        min_token_score: float = 0.48,
+        min_embedding_score: float = 0.78,
+    ) -> dict[str, Any] | None:
+        if not target_text.strip() or not self.gsc_queries:
+            return None
+        norm = target_text.strip().lower()
+
+        exact = self.exact_map.get(norm)
+        if exact is not None:
+            return {**exact, "similarity": 1.0, "match_method": "exact"}
+
+        best_idx: int | None = None
+        best_score = 0.0
+        best_method = "token"
+
+        # 1. Inverted token overlap over candidate GSC queries sharing >= 1 content token
+        t_toks = _content_tokens(norm)
+        cand_indices: set[int] = set()
+        for tok in t_toks:
+            for q_idx in self.inv_tokens.get(tok, ()):
+                cand_indices.add(q_idx)
+
+        for q_idx in cand_indices:
+            tok_sim = _token_similarity_sets(t_toks, self.tokens_by_idx[q_idx])
+            if tok_sim >= min_token_score and tok_sim > best_score:
+                best_score = tok_sim
+                best_idx = q_idx
+                best_method = "token"
+
+        # 2. Vectorized unit-cosine similarity across embedded GSC queries
+        t_vec = self.vec_map.get(norm)
+        if (
+            t_vec is not None
+            and self.emb_matrix is not None
+            and self.emb_matrix.shape[1] == t_vec.shape[0]
+        ):
+            sims = self.emb_matrix @ t_vec
+            max_pos = int(np.argmax(sims))
+            max_cos = float(sims[max_pos])
+            if max_cos >= min_embedding_score and max_cos > best_score:
+                best_score = round(max_cos, 4)
+                best_idx = self.emb_query_indices[max_pos]
+                best_method = "embedding"
+
+        if best_idx is not None:
+            return {
+                **self.gsc_queries[best_idx],
+                "similarity": round(best_score, 3),
+                "match_method": best_method,
+            }
+        return None
+
+
 def match_text_to_gsc(
     target_text: str,
     gsc_queries: list[dict[str, Any]],
@@ -248,47 +407,11 @@ def match_text_to_gsc(
     min_embedding_score: float = 0.78,
 ) -> dict[str, Any] | None:
     """Matches a fan-out search query or prompt to the closest GSC query via exact, unit-normalized cosine, or token overlap."""
-    if not target_text.strip() or not gsc_queries:
-        return None
-    norm = target_text.strip().lower()
-
-    for g in gsc_queries:
-        if g["normalized_query"] == norm:
-            return {**g, "similarity": 1.0, "match_method": "exact"}
-
-    t_vec = vec_map.get(norm) if vec_map else None
-    best_item: dict[str, Any] | None = None
-    best_score = 0.0
-    best_method = "token"
-
-    for g in gsc_queries:
-        gnorm = g["normalized_query"]
-        tok_sim = _token_similarity(norm, gnorm)
-        cand_ok = tok_sim >= min_token_score
-        score = tok_sim if cand_ok else 0.0
-        method = "token"
-
-        if t_vec is not None and vec_map is not None:
-            g_vec = vec_map.get(gnorm)
-            if g_vec is not None and g_vec.shape == t_vec.shape:
-                cos_sim = float(np.dot(t_vec, g_vec))
-                if cos_sim >= min_embedding_score and cos_sim > score:
-                    score = round(cos_sim, 4)
-                    method = "embedding"
-                    cand_ok = True
-
-        if cand_ok and score > best_score:
-            best_score = score
-            best_item = g
-            best_method = method
-
-    if best_item is not None:
-        return {
-            **best_item,
-            "similarity": round(best_score, 3),
-            "match_method": best_method,
-        }
-    return None
+    return _GscMatchIndex(gsc_queries, vec_map).match(
+        target_text,
+        min_token_score=min_token_score,
+        min_embedding_score=min_embedding_score,
+    )
 
 
 def _latest_runs_by_prompt() -> dict[int, dict[str, dict[str, Any]]]:
@@ -335,9 +458,26 @@ def _latest_runs_by_prompt() -> dict[int, dict[str, dict[str, Any]]]:
     return by_prompt
 
 
+def _compact_prompt_surfaces(p_surfaces: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    compact: dict[str, Any] = {}
+    for s_name in ("ai_overview", "ai_mode", "chatgpt"):
+        run = p_surfaces.get(s_name)
+        if not run:
+            continue
+        compact[s_name] = {
+            "has_surface_answer": run["has_surface_answer"],
+            "brand_mentioned": run["brand_mentioned"],
+            "brand_cited": run["brand_cited"],
+            "rank_display": run["rank_display"],
+            "brand_organic_position": run["brand_organic_position"],
+        }
+    return compact
+
+
 def list_prompts_matrix() -> dict[str, Any]:
     gsc_queries = _load_aggregated_gsc_queries()
     vec_map = _load_embedding_vectors()
+    matcher = _GscMatchIndex(gsc_queries, vec_map)
     latest_map = _latest_runs_by_prompt()
 
     with get_conn() as conn:
@@ -353,7 +493,7 @@ def list_prompts_matrix() -> dict[str, Any]:
         pid = int(p["id"])
         p_surfaces = latest_map.get(pid, {})
         seed_or_text = str(p["seed_query"] or p["prompt_text"])
-        matched_gsc = match_text_to_gsc(seed_or_text, gsc_queries, vec_map)
+        matched_gsc = matcher.match(seed_or_text)
 
         compact_surfaces: dict[str, Any] = {}
         for s_name in ("ai_overview", "ai_mode", "chatgpt"):
@@ -393,9 +533,11 @@ def list_prompts_matrix() -> dict[str, Any]:
                 "matched_gsc": (
                     {
                         "query": matched_gsc["query"],
+                        "top_page": matched_gsc.get("top_page", ""),
                         "clicks": matched_gsc["clicks"],
                         "impressions": matched_gsc["impressions"],
                         "avg_position": matched_gsc["avg_position"],
+                        "similarity": matched_gsc["similarity"],
                         "match_method": matched_gsc["match_method"],
                     }
                     if matched_gsc
@@ -424,6 +566,7 @@ def list_prompts_matrix() -> dict[str, Any]:
 def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
     gsc_queries = _load_aggregated_gsc_queries()
     vec_map = _load_embedding_vectors()
+    matcher = _GscMatchIndex(gsc_queries, vec_map)
     latest_map = _latest_runs_by_prompt()
 
     with get_conn() as conn:
@@ -435,13 +578,14 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
     for run in surfaces_detail.values():
         enriched_fanouts: list[dict[str, Any]] = []
         for fq in run.get("fanout_queries") or []:
-            m = match_text_to_gsc(str(fq), gsc_queries, vec_map)
+            m = matcher.match(str(fq))
             enriched_fanouts.append(
                 {
                     "query_text": str(fq),
                     "matched_gsc": (
                         {
                             "query": m["query"],
+                            "top_page": m.get("top_page", ""),
                             "clicks": m["clicks"],
                             "impressions": m["impressions"],
                             "avg_position": m["avg_position"],
@@ -455,9 +599,7 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
             )
         run["fanout_details"] = enriched_fanouts
 
-    matched_gsc = match_text_to_gsc(
-        str(prow["seed_query"] or prow["prompt_text"]), gsc_queries, vec_map
-    )
+    matched_gsc = matcher.match(str(prow["seed_query"] or prow["prompt_text"]))
     return {
         "id": int(prow["id"]),
         "prompt_text": str(prow["prompt_text"]),
@@ -471,12 +613,14 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
 
 def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
     data_mode = get_gsc_data_mode()
-    gsc_queries = _load_aggregated_gsc_queries()
+    pages_by_query, queries_by_page = _load_query_page_pair_maps()
+    gsc_queries = _load_aggregated_gsc_queries(pages_by_query)
     vec_map = _load_embedding_vectors()
+    matcher = _GscMatchIndex(gsc_queries, vec_map)
     latest_map = _latest_runs_by_prompt()
 
     with get_conn() as conn:
-        prompt_rows = conn.execute("SELECT * FROM prompts").fetchall()
+        prompt_rows = conn.execute("SELECT * FROM prompts ORDER BY id DESC").fetchall()
         page_rows = conn.execute(
             """
             SELECT
@@ -486,15 +630,7 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
                 COALESCE(
                     SUM(position * impressions) / NULLIF(SUM(impressions), 0),
                     AVG(position)
-                ) AS avg_position,
-                (
-                    SELECT g2.query
-                    FROM gsc_rows g2
-                    WHERE g2.canonical_url = gsc_rows.canonical_url
-                    GROUP BY g2.query
-                    ORDER BY SUM(g2.impressions) DESC
-                    LIMIT 1
-                ) AS top_query
+                ) AS avg_position
             FROM gsc_rows
             WHERE canonical_url != ''
             GROUP BY canonical_url
@@ -502,35 +638,74 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
             """
         ).fetchall()
 
+    prompt_meta_by_id: dict[int, dict[str, Any]] = {}
+    prompts_by_gsc: dict[str, list[dict[str, Any]]] = {}
+    fanouts_by_gsc: dict[str, list[dict[str, Any]]] = {}
+    fanout_matches: list[dict[str, Any]] = []
+
+    # Per-page connection trackers
     citations_by_url: dict[str, set[str]] = {}
     citation_count_by_url: dict[str, int] = {}
-    fanout_matches: list[dict[str, Any]] = []
-    fanout_hits_by_gsc: dict[str, int] = {}
-    prompts_by_gsc: dict[str, list[str]] = {}
-
-    prompt_text_by_id = {int(p["id"]): str(p["prompt_text"]) for p in prompt_rows}
+    cited_prompts_by_url: dict[str, dict[int, set[str]]] = {}
+    organic_prompts_by_url: dict[str, set[int]] = {}
 
     for p in prompt_rows:
+        pid = int(p["id"])
         ptxt = str(p["prompt_text"])
-        m_prompt = match_text_to_gsc(str(p["seed_query"] or ptxt), gsc_queries, vec_map)
+        intent = str(p["intent_type"])
+        seed_q = str(p["seed_query"])
+        compact_surf = _compact_prompt_surfaces(latest_map.get(pid, {}))
+        prompt_meta_by_id[pid] = {
+            "prompt_id": pid,
+            "prompt_text": ptxt,
+            "intent_type": intent,
+            "seed_query": seed_q,
+            "surfaces": compact_surf,
+        }
+
+        m_prompt = matcher.match(seed_q or ptxt)
         if m_prompt:
-            prompts_by_gsc.setdefault(m_prompt["normalized_query"], []).append(ptxt)
+            prompts_by_gsc.setdefault(m_prompt["normalized_query"], []).append(
+                {
+                    "prompt_id": pid,
+                    "prompt_text": ptxt,
+                    "intent_type": intent,
+                    "seed_query": seed_q,
+                    "match_method": m_prompt["match_method"],
+                    "similarity": m_prompt["similarity"],
+                    "surfaces": compact_surf,
+                }
+            )
 
     for pid, surf_dict in latest_map.items():
-        ptxt = prompt_text_by_id.get(pid, "")
+        pmeta = prompt_meta_by_id.get(pid)
+        ptxt = pmeta["prompt_text"] if pmeta else ""
         for s_name, run in surf_dict.items():
             for cit in run.get("citations") or []:
                 cu = str(cit.get("canonical_url") or "")
                 if cu:
                     citations_by_url.setdefault(cu, set()).add(s_name)
                     citation_count_by_url[cu] = citation_count_by_url.get(cu, 0) + 1
+                    cited_prompts_by_url.setdefault(cu, {}).setdefault(pid, set()).add(s_name)
+
+            for org in run.get("organic_top10") or []:
+                ocu = str(org.get("canonical_url") or "")
+                if ocu:
+                    organic_prompts_by_url.setdefault(ocu, set()).add(pid)
 
             for fq in run.get("fanout_queries") or []:
                 fq_str = str(fq)
-                m = match_text_to_gsc(fq_str, gsc_queries, vec_map)
+                m = matcher.match(fq_str)
                 if m:
-                    fanout_hits_by_gsc[m["normalized_query"]] = (
-                        fanout_hits_by_gsc.get(m["normalized_query"], 0) + 1
+                    fanouts_by_gsc.setdefault(m["normalized_query"], []).append(
+                        {
+                            "fanout_query": fq_str,
+                            "surface": s_name,
+                            "prompt_id": pid,
+                            "prompt_text": ptxt,
+                            "match_method": m["match_method"],
+                            "similarity": m["similarity"],
+                        }
                     )
                 fanout_matches.append(
                     {
@@ -539,6 +714,7 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
                         "prompt_id": pid,
                         "prompt_text": ptxt,
                         "matched_gsc_query": m["query"] if m else None,
+                        "matched_gsc_top_page": m.get("top_page", "") if m else "",
                         "match_method": m["match_method"] if m else None,
                         "similarity": m["similarity"] if m else None,
                         "gsc_clicks": m["clicks"] if m else None,
@@ -550,50 +726,174 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
     needle = (search or "").strip().lower()
     enriched_queries: list[dict[str, Any]] = []
     for g in gsc_queries:
-        if needle and needle not in g["normalized_query"] and needle not in g["top_page"].lower():
-            continue
+        nq = g["normalized_query"]
+        mapped_p = prompts_by_gsc.get(nq, [])
+        mapped_f = fanouts_by_gsc.get(nq, [])
+
+        if needle:
+            prompt_hit = any(needle in mp["prompt_text"].lower() for mp in mapped_p)
+            fanout_hit = any(needle in mf["fanout_query"].lower() for mf in mapped_f)
+            if (
+                needle not in nq
+                and needle not in g["top_page"].lower()
+                and not prompt_hit
+                and not fanout_hit
+            ):
+                continue
+
         item = dict(g)
-        item["mapped_prompts"] = prompts_by_gsc.get(g["normalized_query"], [])
-        item["fanout_hit_count"] = fanout_hits_by_gsc.get(g["normalized_query"], 0)
+        item["mapped_prompts"] = mapped_p
+        item["fanout_details"] = mapped_f
+        item["fanout_hit_count"] = len(mapped_f)
+        item["is_ai_connected"] = bool(mapped_p or mapped_f)
         enriched_queries.append(item)
 
+    # Roll up GSC Landing Pages with all connected GSC Search Queries + Monitored Prompts
     pages: list[dict[str, Any]] = []
     for pr in page_rows:
         cu = str(pr["canonical_url"])
-        if needle and needle not in cu.lower() and needle not in str(pr["top_query"] or "").lower():
-            continue
+        page_gsc_qs = queries_by_page.get(cu, [])
+        top_q = page_gsc_qs[0]["query"] if page_gsc_qs else ""
+
+        # Aggregate prompt connections to this page across all 4 signals:
+        # 1) GSC query matched to tracked prompt, 2) GSC query matched to AI fan-out,
+        # 3) Direct AI citation of this URL, 4) Organic Top-10 appearance on prompt SERP check
+        prompt_links: dict[int, dict[str, Any]] = {}
+        related_gsc_queries: list[dict[str, Any]] = []
+
+        def _ensure_plink(
+            pid: int, links: dict[int, dict[str, Any]] = prompt_links
+        ) -> dict[str, Any] | None:
+            meta = prompt_meta_by_id.get(pid)
+            if not meta:
+                return None
+            if pid not in links:
+                links[pid] = {
+                    "prompt_id": pid,
+                    "prompt_text": meta["prompt_text"],
+                    "intent_type": meta["intent_type"],
+                    "surfaces": meta["surfaces"],
+                    "via": set(),
+                    "matched_queries": set(),
+                    "fanout_queries": set(),
+                }
+            return links[pid]
+
+        for pq in page_gsc_qs:
+            nq = pq["normalized_query"]
+            mp_list = prompts_by_gsc.get(nq, [])
+            mf_list = fanouts_by_gsc.get(nq, [])
+            if not mp_list and not mf_list:
+                continue
+
+            related_gsc_queries.append(
+                {
+                    "query": pq["query"],
+                    "clicks": pq["clicks"],
+                    "impressions": pq["impressions"],
+                    "avg_position": pq["avg_position"],
+                    "prompt_count": len(mp_list),
+                    "fanout_count": len(mf_list),
+                }
+            )
+            for mp in mp_list:
+                pl = _ensure_plink(mp["prompt_id"])
+                if pl:
+                    pl["via"].add("gsc_query")
+                    pl["matched_queries"].add(pq["query"])
+            for mf in mf_list:
+                pl = _ensure_plink(mf["prompt_id"])
+                if pl:
+                    pl["via"].add("fanout")
+                    pl["matched_queries"].add(pq["query"])
+                    pl["fanout_queries"].add(mf["fanout_query"])
+
+        for pid, c_surfaces in cited_prompts_by_url.get(cu, {}).items():
+            pl = _ensure_plink(pid)
+            if pl:
+                pl["via"].add(f"cited:{','.join(sorted(c_surfaces))}")
+
+        for pid in organic_prompts_by_url.get(cu, set()):
+            pl = _ensure_plink(pid)
+            if pl:
+                pl["via"].add("serp_organic")
+
+        serialized_prompts = [
+            {
+                "prompt_id": pl["prompt_id"],
+                "prompt_text": pl["prompt_text"],
+                "intent_type": pl["intent_type"],
+                "surfaces": pl["surfaces"],
+                "via": sorted(pl["via"]),
+                "matched_queries": sorted(pl["matched_queries"])[:5],
+                "fanout_queries": sorted(pl["fanout_queries"])[:5],
+            }
+            for pl in prompt_links.values()
+        ]
+
+        surfaces_citing = sorted(citations_by_url.get(cu, set()))
+        is_prompt_related = bool(serialized_prompts or surfaces_citing)
+
+        if needle:
+            q_match = any(needle in pq["normalized_query"] for pq in page_gsc_qs[:15])
+            p_match = any(needle in sp["prompt_text"].lower() for sp in serialized_prompts)
+            if needle not in cu.lower() and not q_match and not p_match:
+                continue
+
         clicks = int(pr["clicks"] or 0)
         imps = int(pr["impressions"] or 0)
-        surfaces_citing = sorted(citations_by_url.get(cu, set()))
         pages.append(
             {
                 "canonical_url": cu,
-                "top_query": str(pr["top_query"] or ""),
+                "top_query": top_q,
+                "top_gsc_queries": page_gsc_qs[:8],
+                "related_gsc_queries": related_gsc_queries[:12],
+                "related_prompts": serialized_prompts[:25],
+                "related_prompt_count": len(serialized_prompts),
+                "is_prompt_related": is_prompt_related,
                 "clicks": clicks,
                 "impressions": imps,
                 "ctr": round(clicks / imps, 4) if imps > 0 else 0.0,
                 "avg_position": round(float(pr["avg_position"] or 0.0), 1),
                 "cited_in_surfaces": surfaces_citing,
                 "total_ai_citations": citation_count_by_url.get(cu, 0),
+                "organic_prompt_count": len(organic_prompts_by_url.get(cu, set())),
             }
         )
+
+    prompt_related_pages = sorted(
+        [p for p in pages if p["is_prompt_related"]],
+        key=lambda p: (p["related_prompt_count"], p["impressions"]),
+        reverse=True,
+    )
 
     return {
         "data_mode": data_mode,
         "queries": enriched_queries,
         "pages": pages,
+        "prompt_related_pages": prompt_related_pages,
         "fanout_matches": fanout_matches,
     }
 
 
-def get_keyword_bridge(search: str | None = None, limit: int = 200) -> dict[str, Any]:
+def get_keyword_bridge(
+    search: str | None = None,
+    *,
+    only_connected: bool = False,
+    limit: int = 200,
+) -> dict[str, Any]:
     full = _build_full_bridge_data(search=search)
+    connected_queries = [q for q in full["queries"] if q["is_ai_connected"]]
+    target_queries = connected_queries if only_connected else full["queries"]
     return {
         "data_mode": full["data_mode"],
         "total_queries": len(full["queries"]),
+        "connected_query_count": len(connected_queries),
         "total_pages": len(full["pages"]),
-        "queries": full["queries"][:limit],
+        "prompt_related_page_count": len(full["prompt_related_pages"]),
+        "queries": target_queries[:limit],
         "pages": full["pages"][:limit],
+        "prompt_related_pages": full["prompt_related_pages"][:limit],
         "fanout_matches": full["fanout_matches"],
     }
 
@@ -623,7 +923,6 @@ def compute_opportunities() -> list[dict[str, Any]]:
         ):
             continue
 
-        # If live SERP check already proved NO AI Overview is present, do not attribute to AIO
         if q["has_ai_overview"] is False:
             continue
 
@@ -686,11 +985,11 @@ def compute_opportunities() -> list[dict[str, Any]]:
                     ),
                     "metric_badge": f"Pos {pos}",
                     "query": mq,
-                    "url": "",
+                    "url": fm.get("matched_gsc_top_page") or "",
                 }
             )
 
-    # 3. High-SEO / Zero-AI-Citation Landing Pages
+    # 3. High-SEO / Zero-AI-Citation Landing Pages (prioritize pages tied to monitored prompts)
     top_competitor_domains: dict[str, int] = {}
     for surf_dict in latest_map.values():
         for run in surf_dict.values():
@@ -707,14 +1006,20 @@ def compute_opportunities() -> list[dict[str, Any]]:
     for pg in bridge["pages"]:
         if pg["impressions"] >= 200 and 0 < pg["avg_position"] <= 12.0 and pg["total_ai_citations"] == 0:
             lead_q = f" led by \"{pg['top_query']}\"" if pg["top_query"] else ""
+            prompt_boost = 8 if pg["is_prompt_related"] else 0
+            prompt_note = (
+                f" (directly tied to {pg['related_prompt_count']} monitored prompt(s))"
+                if pg["related_prompt_count"] > 0
+                else ""
+            )
             opportunities.append(
                 {
                     "type": "high_seo_zero_ai_page",
-                    "priority": min(92, int(54 + min(30, pg["impressions"] / 150))),
+                    "priority": min(94, int(54 + prompt_boost + min(30, pg["impressions"] / 150))),
                     "title": f"High-SEO / Zero-AI-Citation Page: {pg['canonical_url']}",
                     "summary": (
                         f"Earns {pg['impressions']:,} GSC impressions ({pg['clicks']:,} clicks, weighted pos {pg['avg_position']})"
-                        f"{lead_q}, yet received 0 owned citations across AI Overviews, AI Mode, and OpenAI web_search"
+                        f"{lead_q}{prompt_note}, yet received 0 owned citations across AI Overviews, AI Mode, and OpenAI web_search"
                         + (f" while AI cited {rival_hint}." if rival_hint else ".")
                     ),
                     "action": (
@@ -844,9 +1149,6 @@ async def synthesize_prompts_from_gsc(
     return {"generated": generated, "saved_count": len(saved)}
 
 
-VALID_INTENTS = {"evaluation", "comparison", "best_for", "implementation"}
-
-
 def infer_prompt_intent(text: str, default_intent: str = "evaluation") -> str:
     low = text.lower()
     if any(w in low for w in (" vs ", "versus", "compare", "stack up", "alternatives", "difference between")):
@@ -869,7 +1171,6 @@ def parse_bulk_prompts_text(raw_text: str, default_intent: str = "evaluation") -
         return []
 
     first_lower = lines[0].strip().lower()
-    # Check if input has a CSV header row
     has_csv_header = any(
         first_lower == h or first_lower.startswith(f"{h},") or f",{h}" in first_lower
         for h in ("prompt", "prompt_text", "prompts", "question")

@@ -426,3 +426,48 @@ async def test_bulk_prompt_import_multiline_and_csv_dedup(
             )
             assert r2.status_code == 200
             assert r2.json()["total_prompts"] == 3
+
+
+@pytest.mark.asyncio
+async def test_bridge_query_prompt_fanout_and_page_aggregation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "bridge_agg.db"))
+    monkeypatch.setattr(settings, "railway_environment", "")
+    monkeypatch.setattr(settings, "app_password", "")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            demo = await client.post("/api/demo/load")
+            assert demo.status_code == 200
+
+            bridge = (await client.get("/api/bridge?only_connected=true")).json()
+            assert bridge["connected_query_count"] >= 2
+            assert len(bridge["queries"]) == bridge["connected_query_count"]
+
+            # Verify query drilldown has rich mapped_prompts & fanout_details objects
+            by_q = {q["query"]: q for q in bridge["queries"]}
+            audit_q = by_q["technical seo audit checklist"]
+            assert len(audit_q["mapped_prompts"]) >= 1
+            assert "prompt_text" in audit_q["mapped_prompts"][0]
+            assert "surfaces" in audit_q["mapped_prompts"][0]
+            assert len(audit_q["fanout_details"]) >= 1
+            assert "fanout_query" in audit_q["fanout_details"][0]
+            assert "prompt_text" in audit_q["fanout_details"][0]
+            assert len(audit_q["gsc_pages"]) >= 1
+
+            # Verify page-level rollup aggregates GSC queries + prompts appearing on each URL
+            assert bridge["prompt_related_page_count"] >= 2
+            rel_pages = {p["canonical_url"]: p for p in bridge["prompt_related_pages"]}
+            audit_page = rel_pages["https://acme-seo.io/guides/technical-seo-audit"]
+            assert audit_page["is_prompt_related"] is True
+            assert audit_page["related_prompt_count"] >= 1
+            assert any(
+                rq["query"] == "technical seo audit checklist"
+                for rq in audit_page["related_gsc_queries"]
+            )
+            assert len(audit_page["related_prompts"]) >= 1
+

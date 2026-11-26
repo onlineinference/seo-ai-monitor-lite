@@ -401,7 +401,10 @@ async def run_ai_overview_surface(
     """Queries Google SERP using seed_query when set (realistic keyword SERP + AIO), else prompt_text."""
     serp_query = seed_query.strip() or prompt_text.strip()
     t0 = time.perf_counter()
-    snap = await fetch_serp_snapshot(serp_query, brand)
+    snap, autocomplete = await asyncio.gather(
+        fetch_serp_snapshot(serp_query, brand),
+        fetch_autocomplete_suggestions(serp_query, gl=brand.get("gl", "us"), hl=brand.get("hl", "en")),
+    )
     latency_ms = int((time.perf_counter() - t0) * 1000)
 
     markdown = (
@@ -415,7 +418,7 @@ async def run_ai_overview_surface(
         organic_top10=snap["organic_top10"],
         brand=brand,
     )
-    _upsert_keyword_signal_from_serp(serp_query, snap, scored)
+    _upsert_keyword_signal_from_serp(serp_query, snap, scored, autocomplete=autocomplete)
 
     return {
         "surface": "ai_overview",

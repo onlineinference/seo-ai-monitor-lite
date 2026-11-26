@@ -28,6 +28,7 @@ type TabId = (typeof TABS)[number]["id"];
 export function App() {
   const qc = useQueryClient();
   const [activeTab, setActiveTab] = useState<TabId>("prompts");
+  const [inspectPromptId, setInspectPromptId] = useState<number | null>(null);
   const [showBrandModal, setShowBrandModal] = useState(false);
   const [passcodeInput, setPasscodeInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
@@ -283,12 +284,21 @@ export function App() {
         )}
 
         {activeTab === "prompts" && status && (
-          <PromptMonitorTab status={status} onGoToBridge={() => setActiveTab("bridge")} />
+          <PromptMonitorTab
+            status={status}
+            initialPromptId={inspectPromptId}
+            onClearInitialPrompt={() => setInspectPromptId(null)}
+            onGoToBridge={() => setActiveTab("bridge")}
+          />
         )}
         {activeTab === "bridge" && status && (
           <KeywordBridgeTab
             status={status}
             onGoToSync={() => setActiveTab("opportunities")}
+            onInspectPrompt={(promptId) => {
+              setInspectPromptId(promptId);
+              setActiveTab("prompts");
+            }}
           />
         )}
         {activeTab === "opportunities" && status && brand && (

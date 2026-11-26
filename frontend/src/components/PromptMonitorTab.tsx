@@ -28,16 +28,27 @@ const SURFACES = [
 
 export function PromptMonitorTab({
   status,
+  initialPromptId = null,
+  onClearInitialPrompt,
   onGoToBridge,
 }: {
   status: ApiStatus;
+  initialPromptId?: number | null;
+  onClearInitialPrompt?: () => void;
   onGoToBridge: () => void;
 }) {
   const qc = useQueryClient();
   const csvInputRef = useRef<HTMLInputElement | null>(null);
   const [search, setSearch] = useState("");
-  const [selectedPromptId, setSelectedPromptId] = useState<number | null>(null);
+  const [selectedPromptId, setSelectedPromptId] = useState<number | null>(initialPromptId);
   const [checkedIds, setCheckedIds] = useState<Set<number>>(new Set());
+
+  useEffect(() => {
+    if (initialPromptId !== null) {
+      setSelectedPromptId(initialPromptId);
+      onClearInitialPrompt?.();
+    }
+  }, [initialPromptId, onClearInitialPrompt]);
 
   const [newPrompt, setNewPrompt] = useState("");
   const [newIntent, setNewIntent] = useState("evaluation");

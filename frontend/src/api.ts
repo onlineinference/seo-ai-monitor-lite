@@ -170,15 +170,23 @@ export const api = {
       end_date: string;
     }>(`/api/gsc/sync?days=${days}`, { method: "POST" }),
 
-  getBridge: (search?: string) =>
-    req<{
+  getBridge: (search?: string, onlyConnected = false) => {
+    const params = new URLSearchParams();
+    if (search) params.set("search", search);
+    if (onlyConnected) params.set("only_connected", "true");
+    const qs = params.toString();
+    return req<{
       data_mode: GscDataMode;
       total_queries: number;
+      connected_query_count: number;
       total_pages: number;
+      prompt_related_page_count: number;
       queries: any[];
       pages: any[];
+      prompt_related_pages: any[];
       fanout_matches: any[];
-    }>(`/api/bridge${search ? `?search=${encodeURIComponent(search)}` : ""}`),
+    }>(`/api/bridge${qs ? `?${qs}` : ""}`);
+  },
   enrichKeyword: (query: string) =>
     req<any>("/api/keywords/enrich", { method: "POST", body: JSON.stringify({ query }) }),
   synthesizePrompts: (payload: { count?: number; seed_query?: string; auto_save?: boolean }) =>

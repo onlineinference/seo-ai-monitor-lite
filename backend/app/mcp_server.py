@@ -157,10 +157,15 @@ async def sync_search_console(days: int = 28) -> dict[str, Any]:
 @mcp.tool()
 async def get_search_console_bridge(
     search: str | None = None,
+    only_connected: bool = True,
     limit: int = 50,
 ) -> dict[str, Any]:
-    """Query Search Console keywords, CTR deltas, impression-weighted positions, landing page AI citations, and web_search fan-out matches."""
-    return get_keyword_bridge(search=search, limit=max(1, min(limit, 250)))
+    """Query Search Console keywords & pages tied to monitored prompts (with mapped prompts, fan-out queries, and page-level query rollups)."""
+    return get_keyword_bridge(
+        search=search,
+        only_connected=only_connected,
+        limit=max(1, min(limit, 250)),
+    )
 
 
 @mcp.tool()

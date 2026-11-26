@@ -1,6 +1,7 @@
 import { Fragment, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowUpRight,
   ChevronDown,
   ChevronRight,
   Compass,
@@ -12,21 +13,59 @@ import {
 } from "lucide-react";
 import { api, ApiStatus } from "../api";
 
+function SurfaceMiniBadges({ surfaces }: { surfaces?: Record<string, any> }) {
+  if (!surfaces || Object.keys(surfaces).length === 0) {
+    return <span className="text-[10px] text-slate-500">Not scanned yet</span>;
+  }
+  const labels: Record<string, string> = {
+    ai_overview: "AIO",
+    ai_mode: "AI Mode",
+    chatgpt: "ChatGPT",
+  };
+  return (
+    <div className="inline-flex flex-wrap gap-1">
+      {(["ai_overview", "ai_mode", "chatgpt"] as const).map((k) => {
+        const s = surfaces[k];
+        if (!s) return null;
+        const positive = s.brand_mentioned || s.brand_cited;
+        return (
+          <span
+            key={k}
+            className={`px-1.5 py-0.5 rounded text-[10px] border ${
+              positive
+                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                : "bg-slate-800 text-slate-400 border-slate-700"
+            }`}
+          >
+            {labels[k]}:{" "}
+            {s.brand_cited ? "Cited" : s.brand_mentioned ? s.rank_display || "Mentioned" : "Omitted"}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 export function KeywordBridgeTab({
   status,
   onGoToSync,
+  onInspectPrompt,
 }: {
   status: ApiStatus;
   onGoToSync: () => void;
+  onInspectPrompt: (promptId: number) => void;
 }) {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
+  const [onlyConnectedQueries, setOnlyConnectedQueries] = useState(false);
+  const [onlyPromptPages, setOnlyPromptPages] = useState(true);
   const [expandedQuery, setExpandedQuery] = useState<string | null>(null);
+  const [expandedPage, setExpandedPage] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const { data, isLoading } = useQuery({
-    queryKey: ["bridge", search],
-    queryFn: () => api.getBridge(search || undefined),
+    queryKey: ["bridge", search, onlyConnectedQueries],
+    queryFn: () => api.getBridge(search || undefined, onlyConnectedQueries),
   });
 
   const enrichMut = useMutation({
@@ -53,16 +92,23 @@ export function KeywordBridgeTab({
     return <div className="p-8 text-xs text-slate-400">Loading Search Console &amp; SERP Keyword Bridge...</div>;
   }
 
+  const displayedPages =
+    onlyPromptPages && data.prompt_related_pages?.length > 0
+      ? data.prompt_related_pages
+      : onlyPromptPages
+      ? data.prompt_related_pages || []
+      : data.pages || [];
+
   return (
     <div className="space-y-6">
       {/* Action Header */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold text-white">
-            Search Console Queries &amp; Pages &harr; AI Surfaces &amp; SERP Signals
+            Search Console Queries &amp; Pages &harr; Monitored Prompts &amp; AI Fan-Outs
           </h3>
           <p className="text-xs text-slate-400 mt-0.5">
-            Connects GSC clicks, impressions, CTR deltas, and impression-weighted positions to `web_search` fan-out queries, Organic Top-10 rank, PAA, and Autocomplete.
+            Click any query or landing page row to inspect the exact monitored prompts, `web_search` fan-out queries, and GSC query-to-page pairs behind it.
           </p>
         </div>
 
@@ -72,8 +118,8 @@ export function KeywordBridgeTab({
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search queries or URLs..."
-              className="pl-8 pr-3 py-1.5 text-xs rounded-lg bg-slate-950 border border-slate-800 text-slate-200 w-52"
+              placeholder="Search queries, URLs, or prompts..."
+              className="pl-8 pr-3 py-1.5 text-xs rounded-lg bg-slate-950 border border-slate-800 text-slate-200 w-56"
             />
           </div>
           <button
@@ -108,15 +154,39 @@ export function KeywordBridgeTab({
         </div>
       )}
 
-      {/* 1. GSC Queries + SERP Keyword Signals Table */}
+      {/* 1. GSC Queries + Connected Prompts & Fan-Outs Table */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-x-auto">
-        <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-            Search Console Queries + Live SERP Keyword Signals ({data.queries.length}
-            {data.total_queries > data.queries.length ? ` of ${data.total_queries}` : ""})
-          </h4>
+        <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+              1. Search Console Queries &harr; Prompts &amp; Fan-Outs ({data.queries.length})
+            </h4>
+            <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+              <button
+                onClick={() => setOnlyConnectedQueries(false)}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  !onlyConnectedQueries
+                    ? "bg-slate-800 text-white font-medium"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                All GSC Queries ({data.total_queries.toLocaleString()})
+              </button>
+              <button
+                onClick={() => setOnlyConnectedQueries(true)}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  onlyConnectedQueries
+                    ? "bg-indigo-600 text-white font-medium"
+                    : "text-indigo-300 hover:text-white"
+                }`}
+              >
+                Prompt / Fan-Out Connected ({data.connected_query_count.toLocaleString()})
+              </button>
+            </div>
+          </div>
+
           <span className="text-[11px] text-slate-400">
-            Positions are impression-weighted · Click any row for PAA, Autocomplete &amp; SERP features
+            Click any query row to view its mapped prompts, fan-out queries &amp; SERP signals
           </span>
         </div>
 
@@ -137,7 +207,9 @@ export function KeywordBridgeTab({
             {data.queries.length === 0 ? (
               <tr>
                 <td colSpan={8} className="py-8 text-center text-slate-500">
-                  No Search Console queries yet. Sync via the GSC API in Tab 3 or click Load Demo Project.
+                  {onlyConnectedQueries
+                    ? "No GSC queries matched current prompts or fan-outs yet."
+                    : "No Search Console queries yet. Sync via the GSC API in Tab 3 or click Load Demo Project."}
                 </td>
               </tr>
             ) : (
@@ -147,6 +219,9 @@ export function KeywordBridgeTab({
                   q.has_ai_overview !== null ||
                   q.paa_questions?.length > 0 ||
                   q.autocomplete?.length > 0;
+                const mappedPrompts: any[] = q.mapped_prompts || [];
+                const fanoutDetails: any[] = q.fanout_details || [];
+
                 return (
                   <Fragment key={q.query}>
                     <tr
@@ -228,13 +303,13 @@ export function KeywordBridgeTab({
                       <td className="py-3 px-3 text-center">
                         <div className="inline-flex flex-wrap justify-center gap-1">
                           {q.fanout_hit_count > 0 && (
-                            <span className="px-2 py-0.5 rounded text-[10px] bg-indigo-500/20 text-indigo-300">
+                            <span className="px-2 py-0.5 rounded text-[10px] bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
                               {q.fanout_hit_count}x Fan-Out
                             </span>
                           )}
-                          {q.mapped_prompts?.length > 0 && (
-                            <span className="px-2 py-0.5 rounded text-[10px] bg-slate-800 text-slate-300">
-                              {q.mapped_prompts.length} prompt(s)
+                          {mappedPrompts.length > 0 && (
+                            <span className="px-2 py-0.5 rounded text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                              {mappedPrompts.length} prompt(s)
                             </span>
                           )}
                         </div>
@@ -265,32 +340,126 @@ export function KeywordBridgeTab({
                     </tr>
 
                     {isExpanded && (
-                      <tr className="bg-slate-950/70">
-                        <td colSpan={8} className="px-6 py-4">
-                          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                      <tr className="bg-slate-950/80">
+                        <td colSpan={8} className="px-6 py-4 space-y-4">
+                          {/* AI Bridge Details: Mapped Prompts + Observed Fan-Outs + Ranking Pages */}
+                          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5 space-y-2">
+                              <div className="font-semibold text-emerald-300 flex items-center justify-between">
+                                <span>Mapped Monitored Prompts ({mappedPrompts.length})</span>
+                                <span className="text-[10px] font-normal text-slate-400">
+                                  Matched via exact / embedding cosine / token overlap
+                                </span>
+                              </div>
+                              {mappedPrompts.length === 0 ? (
+                                <p className="text-slate-500 text-[11px]">
+                                  No tracked prompt maps directly to &ldquo;{q.query}&rdquo; as its primary keyword yet. Click <strong>+ Prompts</strong> on the right to generate buyer prompts from it.
+                                </p>
+                              ) : (
+                                <div className="divide-y divide-slate-800/80">
+                                  {mappedPrompts.map((mp: any) => (
+                                    <div key={mp.prompt_id} className="py-2 first:pt-0 last:pb-0 space-y-1.5">
+                                      <div className="flex items-start justify-between gap-2">
+                                        <span className="text-slate-100 font-medium leading-snug">
+                                          {mp.prompt_text}
+                                        </span>
+                                        <button
+                                          onClick={() => onInspectPrompt(mp.prompt_id)}
+                                          className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-300 text-[11px] shrink-0"
+                                        >
+                                          Inspect <ArrowUpRight className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-mono text-[10px]">
+                                          {mp.match_method} ({mp.similarity})
+                                        </span>
+                                        <SurfaceMiniBadges surfaces={mp.surfaces} />
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5 space-y-2">
+                              <div className="font-semibold text-indigo-300 flex items-center justify-between">
+                                <span>Observed AI `web_search` Fan-Out Hits ({fanoutDetails.length})</span>
+                                <span className="text-[10px] font-normal text-slate-400">
+                                  Sub-queries emitted by AI while answering prompts
+                                </span>
+                              </div>
+                              {fanoutDetails.length === 0 ? (
+                                <p className="text-slate-500 text-[11px]">
+                                  No observed OpenAI `web_search` fan-out queries have matched &ldquo;{q.query}&rdquo; yet. Run prompts in Tab 1 to capture live fan-out sub-queries.
+                                </p>
+                              ) : (
+                                <div className="divide-y divide-slate-800/80">
+                                  {fanoutDetails.map((fd: any, i: number) => (
+                                    <div key={i} className="py-2 first:pt-0 last:pb-0 space-y-1">
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="font-mono text-indigo-200">
+                                          &ldquo;{fd.fanout_query}&rdquo;
+                                        </span>
+                                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-mono text-[10px] shrink-0">
+                                          {fd.match_method} ({fd.similarity})
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                                        <span className="truncate">
+                                          From prompt: {fd.prompt_text}
+                                        </span>
+                                        <button
+                                          onClick={() => onInspectPrompt(fd.prompt_id)}
+                                          className="inline-flex items-center gap-0.5 text-indigo-300 hover:underline shrink-0"
+                                        >
+                                          View Run <ArrowUpRight className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* GSC Pages for this Query + SERP Signals */}
+                          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs pt-1 border-t border-slate-800/70">
                             <div>
                               <div className="font-medium text-slate-300 mb-1.5">
-                                People Also Ask (SERP PAA)
+                                GSC Pages Ranking for &ldquo;{q.query}&rdquo;
                               </div>
-                              {q.paa_questions?.length > 0 ? (
-                                <ul className="space-y-1 text-slate-400 list-disc pl-4">
-                                  {q.paa_questions.map((pq: string, i: number) => (
-                                    <li key={i}>{pq}</li>
+                              {q.gsc_pages?.length > 0 ? (
+                                <div className="space-y-1 text-[11px]">
+                                  {q.gsc_pages.map((gp: any) => (
+                                    <div key={gp.canonical_url} className="flex items-center justify-between gap-2">
+                                      <span className="font-mono text-slate-300 truncate">
+                                        {gp.canonical_url}
+                                      </span>
+                                      <span className="text-slate-400 font-mono shrink-0">
+                                        {gp.impressions.toLocaleString()} impr · Pos {gp.avg_position}
+                                      </span>
+                                    </div>
                                   ))}
-                                </ul>
+                                </div>
                               ) : (
-                                <p className="text-slate-500">
-                                  Click &ldquo;Signals&rdquo; (with SERPAPI_KEY) to capture live PAA questions.
-                                </p>
+                                <p className="text-slate-500">No page URL recorded.</p>
                               )}
                             </div>
 
                             <div>
                               <div className="font-medium text-slate-300 mb-1.5">
-                                Google Autocomplete Modifiers
+                                People Also Ask &amp; Autocomplete
                               </div>
-                              {q.autocomplete?.length > 0 ? (
-                                <div className="flex flex-wrap gap-1.5">
+                              {q.paa_questions?.length > 0 && (
+                                <ul className="space-y-1 text-slate-400 list-disc pl-4 mb-2">
+                                  {q.paa_questions.map((pq: string, i: number) => (
+                                    <li key={i}>{pq}</li>
+                                  ))}
+                                </ul>
+                              )}
+                              {q.autocomplete?.length > 0 && (
+                                <div className="flex flex-wrap gap-1">
                                   {q.autocomplete.map((ac: string, i: number) => (
                                     <span
                                       key={i}
@@ -300,34 +469,35 @@ export function KeywordBridgeTab({
                                     </span>
                                   ))}
                                 </div>
-                              ) : (
+                              )}
+                              {!q.paa_questions?.length && !q.autocomplete?.length && (
                                 <p className="text-slate-500">
-                                  Click &ldquo;Signals&rdquo; to pull free Google Suggest long-tail expansions.
+                                  {q.has_ai_overview !== null
+                                    ? "No PAA box appeared on this SERP. Click \"Signals\" to refresh PAA & Google Suggest expansions."
+                                    : "Click \"Signals\" on the right to fetch live PAA & Google Autocomplete expansions."}
                                 </p>
                               )}
                             </div>
 
-                            <div className="space-y-2">
-                              <div>
-                                <div className="font-medium text-slate-300 mb-1">
-                                  Detected SERP Features &amp; Top Organic Domains
-                                </div>
-                                <div className="flex flex-wrap gap-1 mb-2">
-                                  {(q.serp_features || []).map((f: string) => (
-                                    <span
-                                      key={f}
-                                      className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 text-[10px]"
-                                    >
-                                      {f.replaceAll("_", " ")}
-                                    </span>
-                                  ))}
-                                </div>
-                                {q.top_organic_domains?.length > 0 && (
-                                  <div className="text-[11px] text-slate-400">
-                                    Top Organic: {q.top_organic_domains.join(", ")}
-                                  </div>
-                                )}
+                            <div>
+                              <div className="font-medium text-slate-300 mb-1">
+                                Detected SERP Features &amp; Top Organic Domains
                               </div>
+                              <div className="flex flex-wrap gap-1 mb-2">
+                                {(q.serp_features || []).map((f: string) => (
+                                  <span
+                                    key={f}
+                                    className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 text-[10px]"
+                                  >
+                                    {f.replaceAll("_", " ")}
+                                  </span>
+                                ))}
+                              </div>
+                              {q.top_organic_domains?.length > 0 && (
+                                <div className="text-[11px] text-slate-400">
+                                  Top Organic: {q.top_organic_domains.join(", ")}
+                                </div>
+                              )}
                             </div>
                           </div>
                         </td>
@@ -341,117 +511,262 @@ export function KeywordBridgeTab({
         </table>
       </div>
 
-      {/* 2. Landing Page URL Join + OpenAI web_search Fan-Out Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div className="lg:col-span-7 rounded-xl border border-slate-800 bg-slate-900/70 overflow-x-auto">
-          <div className="px-4 py-3 border-b border-slate-800">
+      {/* 2. Aggregated GSC Landing Pages Appearing Related to Monitored Prompts */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-x-auto">
+        <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3">
             <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-              Page Bridge: GSC Landing Pages vs. AI Citations ({data.pages.length})
+              2. GSC Landing Pages &amp; Queries Related to Monitored Prompts ({displayedPages.length})
             </h4>
+            <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+              <button
+                onClick={() => setOnlyPromptPages(true)}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  onlyPromptPages
+                    ? "bg-indigo-600 text-white font-medium"
+                    : "text-indigo-300 hover:text-white"
+                }`}
+              >
+                Prompt-Related Pages ({data.prompt_related_page_count.toLocaleString()})
+              </button>
+              <button
+                onClick={() => setOnlyPromptPages(false)}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  !onlyPromptPages
+                    ? "bg-slate-800 text-white font-medium"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                All GSC Pages ({data.total_pages.toLocaleString()})
+              </button>
+            </div>
           </div>
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
-                <th className="py-2.5 px-4">Landing Page &amp; Top Query</th>
-                <th className="py-2.5 px-2 text-right">Clicks</th>
-                <th className="py-2.5 px-2 text-right">Impr.</th>
-                <th className="py-2.5 px-2 text-right">Wtd Pos</th>
-                <th className="py-2.5 px-4 text-center">Cited By AI Surfaces</th>
+
+          <span className="text-[11px] text-slate-400">
+            Aggregates GSC URLs tied via prompt keywords, AI fan-outs, SERP Top-10, or AI citations · Click any URL to expand
+          </span>
+        </div>
+
+        <table className="w-full text-left border-collapse text-xs">
+          <thead>
+            <tr className="border-b border-slate-800 text-[11px] uppercase text-slate-400">
+              <th className="py-2.5 px-4">GSC Landing Page &amp; Related Search Queries</th>
+              <th className="py-2.5 px-2 text-right">Clicks</th>
+              <th className="py-2.5 px-2 text-right">Impr.</th>
+              <th className="py-2.5 px-2 text-right">Wtd Pos</th>
+              <th className="py-2.5 px-3 text-center">Connected Prompts</th>
+              <th className="py-2.5 px-4 text-center">Cited By AI Surfaces</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-800/60">
+            {displayedPages.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="py-8 text-center text-slate-500">
+                  {onlyPromptPages
+                    ? "No GSC landing pages connected to tracked prompts yet."
+                    : "No GSC landing pages available yet."}
+                </td>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/60">
-              {data.pages.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="py-6 text-center text-slate-500">
-                    No page metrics available yet.
-                  </td>
-                </tr>
-              ) : (
-                data.pages.map((pg: any) => (
-                  <tr key={pg.canonical_url} className="hover:bg-slate-800/30">
-                    <td className="py-2.5 px-4 max-w-xs">
-                      <div className="font-mono text-slate-200 truncate text-[11px]">
-                        {pg.canonical_url}
-                      </div>
-                      {pg.top_query && (
-                        <div className="text-[11px] text-slate-500 truncate">
-                          Top query: {pg.top_query}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-slate-200">
-                      {pg.clicks.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-slate-400">
-                      {pg.impressions.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-2 text-right font-mono text-slate-300">
-                      {pg.avg_position}
-                    </td>
-                    <td className="py-2.5 px-4 text-center">
-                      {pg.cited_in_surfaces.length > 0 ? (
-                        <div className="inline-flex flex-wrap justify-center gap-1">
-                          {pg.cited_in_surfaces.map((s: string) => (
-                            <span
-                              key={s}
-                              className="px-2 py-0.5 rounded text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                            >
-                              {s}
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded text-[10px] bg-slate-800 text-slate-500">
-                          0 AI Citations
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="lg:col-span-5 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-          <div>
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-              OpenAI `web_search` Fan-Out &rarr; GSC Match
-            </h4>
-            <p className="text-[11px] text-slate-400 mt-0.5">
-              Exact web search queries emitted behind the scenes matched via exact, embedding cosine, or token overlap
-            </p>
-          </div>
-
-          <div className="divide-y divide-slate-800/70 max-h-96 overflow-y-auto text-xs">
-            {data.fanout_matches.length === 0 ? (
-              <div className="py-6 text-slate-500 text-center">
-                No fan-out queries captured yet. Run an OpenAI Web Search prompt check first.
-              </div>
             ) : (
-              data.fanout_matches.map((fm: any, idx: number) => (
-                <div key={idx} className="py-2.5 space-y-1">
-                  <div className="font-mono text-indigo-300">
-                    &ldquo;{fm.fanout_query}&rdquo;
-                  </div>
-                  <div className="text-[11px] text-slate-500 truncate">
-                    From prompt: {fm.prompt_text}
-                  </div>
-                  {fm.matched_gsc_query ? (
-                    <div className="text-[11px] text-emerald-300">
-                      &rarr; Matched GSC ({fm.match_method}): &ldquo;{fm.matched_gsc_query}&rdquo; (
-                      {fm.gsc_impressions.toLocaleString()} impr · Pos {fm.gsc_position})
-                    </div>
-                  ) : (
-                    <div className="text-[11px] text-amber-300/80">
-                      &rarr; Net-new keyword gap (not ranking in your Search Console data yet)
-                    </div>
-                  )}
-                </div>
-              ))
+              displayedPages.map((pg: any) => {
+                const isExpanded = expandedPage === pg.canonical_url;
+                const relQueries: any[] = pg.related_gsc_queries || [];
+                const previewQueries =
+                  relQueries.length > 0 ? relQueries : pg.top_gsc_queries || [];
+
+                return (
+                  <Fragment key={pg.canonical_url}>
+                    <tr
+                      onClick={() => setExpandedPage(isExpanded ? null : pg.canonical_url)}
+                      className="hover:bg-slate-800/40 cursor-pointer"
+                    >
+                      <td className="py-3 px-4 max-w-lg">
+                        <div className="flex items-center gap-1.5">
+                          {isExpanded ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          )}
+                          <span className="font-mono text-slate-100 truncate text-xs">
+                            {pg.canonical_url}
+                          </span>
+                        </div>
+                        {previewQueries.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1.5 pl-5">
+                            {previewQueries.slice(0, 4).map((rq: any) => (
+                              <span
+                                key={rq.query}
+                                className="px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-[10px] text-slate-300"
+                              >
+                                {rq.query}{" "}
+                                <span className="text-slate-500 font-mono">
+                                  ({rq.impressions.toLocaleString()} impr · P{rq.avg_position})
+                                </span>
+                              </span>
+                            ))}
+                            {previewQueries.length > 4 && (
+                              <span className="text-[10px] text-slate-500 self-center">
+                                +{previewQueries.length - 4} more
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-2 text-right font-mono text-slate-200">
+                        {pg.clicks.toLocaleString()}
+                      </td>
+                      <td className="py-3 px-2 text-right font-mono text-slate-300">
+                        {pg.impressions.toLocaleString()}
+                      </td>
+                      <td className="py-3 px-2 text-right font-mono text-slate-300">
+                        {pg.avg_position}
+                      </td>
+                      <td className="py-3 px-3 text-center">
+                        <div className="inline-flex flex-wrap justify-center gap-1">
+                          {pg.related_prompt_count > 0 ? (
+                            <span className="px-2 py-0.5 rounded text-[10px] bg-indigo-500/20 text-indigo-200 border border-indigo-500/30">
+                              {pg.related_prompt_count} prompt(s)
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-600">0 prompts</span>
+                          )}
+                          {relQueries.length > 0 && (
+                            <span className="px-2 py-0.5 rounded text-[10px] bg-slate-800 text-slate-300">
+                              {relQueries.length} GSC {relQueries.length === 1 ? "query" : "queries"}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-center">
+                        {pg.cited_in_surfaces.length > 0 ? (
+                          <div className="inline-flex flex-wrap justify-center gap-1">
+                            {pg.cited_in_surfaces.map((s: string) => (
+                              <span
+                                key={s}
+                                className="px-2 py-0.5 rounded text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                              >
+                                {s}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded text-[10px] bg-slate-800 text-slate-500">
+                            0 AI Citations
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+
+                    {isExpanded && (
+                      <tr className="bg-slate-950/80">
+                        <td colSpan={6} className="px-6 py-4">
+                          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                            {/* Left: GSC Search Queries on this Page */}
+                            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5 space-y-2">
+                              <div className="font-semibold text-sky-300 flex items-center justify-between">
+                                <span>
+                                  {relQueries.length > 0
+                                    ? `Prompt-Connected GSC Queries on This Page (${relQueries.length})`
+                                    : `Top GSC Search Queries on This Page (${(pg.top_gsc_queries || []).length})`}
+                                </span>
+                                <span className="text-[10px] font-normal text-slate-400">
+                                  Clicks · Impressions · Wtd Pos
+                                </span>
+                              </div>
+                              <div className="divide-y divide-slate-800/80">
+                                {(relQueries.length > 0 ? relQueries : pg.top_gsc_queries || []).map(
+                                  (rq: any) => (
+                                    <div
+                                      key={rq.query}
+                                      className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="text-slate-100 font-medium truncate">
+                                          {rq.query}
+                                        </div>
+                                        <div className="flex gap-1.5 mt-0.5">
+                                          {rq.prompt_count > 0 && (
+                                            <span className="text-[10px] text-emerald-300">
+                                              {rq.prompt_count} prompt match(es)
+                                            </span>
+                                          )}
+                                          {rq.fanout_count > 0 && (
+                                            <span className="text-[10px] text-indigo-300">
+                                              {rq.fanout_count}x fan-out hit(s)
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                      <div className="font-mono text-[11px] text-slate-300 shrink-0 text-right">
+                                        {rq.clicks.toLocaleString()} clk · {rq.impressions.toLocaleString()} impr · Pos{" "}
+                                        {rq.avg_position}
+                                      </div>
+                                    </div>
+                                  )
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Right: Monitored Prompts Connected to this Page */}
+                            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5 space-y-2">
+                              <div className="font-semibold text-indigo-300 flex items-center justify-between">
+                                <span>
+                                  Monitored Prompts Appearing With This Page ({(pg.related_prompts || []).length})
+                                </span>
+                                <span className="text-[10px] font-normal text-slate-400">
+                                  Via GSC Query, Fan-Out, Citation, or SERP Top-10
+                                </span>
+                              </div>
+                              {!pg.related_prompts?.length ? (
+                                <p className="text-slate-500 text-[11px]">
+                                  No monitored prompts are connected to this URL yet.
+                                </p>
+                              ) : (
+                                <div className="divide-y divide-slate-800/80 max-h-72 overflow-y-auto pr-1">
+                                  {pg.related_prompts.map((rp: any) => (
+                                    <div key={rp.prompt_id} className="py-2 first:pt-0 last:pb-0 space-y-1.5">
+                                      <div className="flex items-start justify-between gap-2">
+                                        <span className="text-slate-100 font-medium leading-snug">
+                                          {rp.prompt_text}
+                                        </span>
+                                        <button
+                                          onClick={() => onInspectPrompt(rp.prompt_id)}
+                                          className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-300 text-[11px] shrink-0"
+                                        >
+                                          Inspect <ArrowUpRight className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        {(rp.via || []).map((v: string) => (
+                                          <span
+                                            key={v}
+                                            className="px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 font-mono text-[10px]"
+                                          >
+                                            {v.replace("_", " ")}
+                                          </span>
+                                        ))}
+                                        {rp.matched_queries?.length > 0 && (
+                                          <span className="text-[10px] text-slate-400 truncate">
+                                            via &ldquo;{rp.matched_queries.join('", "')}&rdquo;
+                                          </span>
+                                        )}
+                                      </div>
+                                      <SurfaceMiniBadges surfaces={rp.surfaces} />
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })
             )}
-          </div>
-        </div>
+          </tbody>
+        </table>
       </div>
     </div>
   );
