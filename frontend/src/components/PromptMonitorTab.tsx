@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   ExternalLink,
+  FileUp,
   Loader2,
   MinusCircle,
   Play,
@@ -33,12 +34,19 @@ export function PromptMonitorTab({
   onGoToBridge: () => void;
 }) {
   const qc = useQueryClient();
+  const csvInputRef = useRef<HTMLInputElement | null>(null);
   const [search, setSearch] = useState("");
   const [selectedPromptId, setSelectedPromptId] = useState<number | null>(null);
+  const [checkedIds, setCheckedIds] = useState<Set<number>>(new Set());
 
   const [newPrompt, setNewPrompt] = useState("");
   const [newIntent, setNewIntent] = useState("evaluation");
   const [newSeed, setNewSeed] = useState("");
+
+  const [showBulk, setShowBulk] = useState(false);
+  const [bulkText, setBulkText] = useState("");
+  const [bulkDefaultIntent, setBulkDefaultIntent] = useState("evaluation");
+  const [bulkMessage, setBulkMessage] = useState<string | null>(null);
 
   const [showAdhoc, setShowAdhoc] = useState(false);
   const [adhocText, setAdhocText] = useState("");
@@ -95,12 +103,40 @@ export function PromptMonitorTab({
       setNewSeed("");
       qc.invalidateQueries({ queryKey: ["prompts"] });
       qc.invalidateQueries({ queryKey: ["status"] });
+      qc.invalidateQueries({ queryKey: ["bridge"] });
     },
+  });
+
+  const bulkMut = useMutation({
+    mutationFn: () =>
+      api.bulkAddPrompts({
+        raw_text: bulkText,
+        default_intent: bulkDefaultIntent,
+      }),
+    onSuccess: (res) => {
+      setRunError(null);
+      setBulkMessage(
+        `Imported ${res.newly_added} new prompts (${res.unique_processed} unique processed${
+          res.updated_or_existing > 0 ? `, ${res.updated_or_existing} existing updated/deduped` : ""
+        }). Total tracked: ${res.total_prompts}.`
+      );
+      setBulkText("");
+      setShowBulk(false);
+      qc.invalidateQueries({ queryKey: ["prompts"] });
+      qc.invalidateQueries({ queryKey: ["status"] });
+      qc.invalidateQueries({ queryKey: ["bridge"] });
+    },
+    onError: (err: Error) => setRunError(err.message),
   });
 
   const deleteMut = useMutation({
     mutationFn: (id: number) => api.deletePrompt(id),
-    onSuccess: () => {
+    onSuccess: (_, deletedId) => {
+      setCheckedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(deletedId);
+        return next;
+      });
       qc.invalidateQueries({ queryKey: ["prompts"] });
       qc.invalidateQueries({ queryKey: ["status"] });
     },
@@ -125,8 +161,55 @@ export function PromptMonitorTab({
     (p) =>
       !search ||
       p.prompt_text.toLowerCase().includes(search.toLowerCase()) ||
-      (p.seed_query || "").toLowerCase().includes(search.toLowerCase())
+      (p.seed_query || "").toLowerCase().includes(search.toLowerCase()) ||
+      (p.matched_gsc?.query || "").toLowerCase().includes(search.toLowerCase())
   );
+
+  const visibleIds = prompts.map((p) => p.id);
+  const selectedVisibleCount = visibleIds.filter((id) => checkedIds.has(id)).length;
+  const allVisibleSelected = visibleIds.length > 0 && selectedVisibleCount === visibleIds.length;
+
+  const toggleAllVisible = () => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        visibleIds.forEach((id) => next.delete(id));
+      } else {
+        visibleIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  };
+
+  const toggleOne = (id: number) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const bulkLinePreviewCount = bulkText
+    .split(/\r?\n/)
+    .map((ln) => ln.trim())
+    .filter(Boolean).length;
+
+  const handleRunToolbarClick = () => {
+    if (checkedIds.size > 0) {
+      runMut.mutate(Array.from(checkedIds));
+      return;
+    }
+    if (
+      prompts.length > 25 &&
+      !window.confirm(
+        `Run all ${prompts.length} prompts across ${status.available_surfaces.join(", ")}?\n\nTip: Check specific rows in the table if you want to test a smaller batch first.`
+      )
+    ) {
+      return;
+    }
+    runMut.mutate(undefined);
+  };
 
   return (
     <div className="space-y-5">
@@ -178,6 +261,15 @@ export function PromptMonitorTab({
         </div>
       )}
 
+      {bulkMessage && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300 flex items-center justify-between">
+          <span>{bulkMessage}</span>
+          <button onClick={() => setBulkMessage(null)} className="text-emerald-300 hover:text-white">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {runError && (
         <div className="rounded-lg border border-rose-500/30 bg-rose-950/25 px-4 py-2.5 text-xs text-rose-200 flex items-center justify-between">
           <span>{runError}</span>
@@ -195,12 +287,18 @@ export function PromptMonitorTab({
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter tracked prompts..."
+              placeholder="Filter tracked prompts or GSC matches..."
               className="pl-9 pr-3 py-1.5 text-xs rounded-lg bg-slate-950 border border-slate-800 text-slate-200 w-64"
             />
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => setShowBulk((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200"
+            >
+              <FileUp className="w-3.5 h-3.5" /> Bulk Import (Paste / CSV)
+            </button>
             <button
               onClick={onGoToBridge}
               className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200"
@@ -218,19 +316,23 @@ export function PromptMonitorTab({
                 runMut.isPending ||
                 isJobRunning ||
                 status.available_surfaces.length === 0 ||
-                prompts.length === 0
+                (data?.total_prompts || 0) === 0
               }
-              onClick={() => runMut.mutate(undefined)}
+              onClick={handleRunToolbarClick}
               title="Uses 2-3 SerpApi searches + 1 OpenAI web_search call per prompt"
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white"
             >
               <Play className="w-3.5 h-3.5" />
-              {isJobRunning ? "Scan Running..." : "Run All Prompts"}
+              {isJobRunning
+                ? "Scan Running..."
+                : checkedIds.size > 0
+                ? `Run Selected (${checkedIds.size})`
+                : `Run All Prompts (${data?.total_prompts || 0})`}
             </button>
           </div>
         </div>
 
-        {/* Inline Add Prompt Form */}
+        {/* Inline Single-Prompt Add Form */}
         <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-800/70">
           <input
             value={newPrompt}
@@ -263,6 +365,88 @@ export function PromptMonitorTab({
           </button>
         </div>
       </div>
+
+      {/* Bulk Paste / CSV Upload Panel */}
+      {showBulk && (
+        <div className="rounded-xl border border-emerald-500/35 bg-slate-900/95 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-emerald-300">
+                Bulk Import Prompts (Multi-Line Paste or `.csv` File)
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Paste one prompt per line, `Prompt text | seed keyword`, or upload a `.csv` with `prompt` (plus optional `seed_query` and `intent_type` columns). Duplicate lines are automatically skipped and intent types are auto-detected.
+              </p>
+            </div>
+            <button onClick={() => setShowBulk(false)} className="text-slate-400 hover:text-white">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <textarea
+            rows={7}
+            value={bulkText}
+            onChange={(e) => setBulkText(e.target.value)}
+            placeholder={
+              "Who are the best vacation rental companies in the Outer Banks for large groups?\n" +
+              "Which Outer Banks rental companies specialize in homes with private pools? | outer banks luxury rentals with pool\n" +
+              "..."
+            }
+            className="w-full px-3 py-2.5 text-xs rounded-lg bg-slate-950 border border-slate-800 text-white font-mono leading-relaxed"
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <input
+                ref={csvInputRef}
+                type="file"
+                accept=".csv,.txt,.tsv"
+                className="hidden"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (f) {
+                    const text = await f.text();
+                    setBulkText(text);
+                  }
+                  e.target.value = "";
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => csvInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200"
+              >
+                <FileUp className="w-3.5 h-3.5" /> Load `.csv` or `.txt` File
+              </button>
+
+              <span className="text-slate-400 ml-1">Fallback Intent:</span>
+              <select
+                value={bulkDefaultIntent}
+                onChange={(e) => setBulkDefaultIntent(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-200"
+              >
+                <option value="evaluation">Evaluation</option>
+                <option value="comparison">Comparison</option>
+                <option value="best_for">Best For</option>
+                <option value="implementation">Implementation</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-slate-400 font-mono">
+                {bulkLinePreviewCount} non-empty line(s)
+              </span>
+              <button
+                disabled={!bulkText.trim() || bulkMut.isPending}
+                onClick={() => bulkMut.mutate()}
+                className="px-4 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white"
+              >
+                {bulkMut.isPending ? "Importing & Embedding..." : "Import Prompts"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Ad-hoc Live Check */}
       {showAdhoc && (
@@ -320,7 +504,16 @@ export function PromptMonitorTab({
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
-              <th className="py-3 px-4">Tracked Prompt &amp; Seed / GSC Keyword</th>
+              <th className="py-3 pl-4 pr-2 w-8">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  onChange={toggleAllVisible}
+                  title="Select all visible prompts"
+                  className="rounded border-slate-700 bg-slate-950"
+                />
+              </th>
+              <th className="py-3 px-3">Tracked Prompt &amp; Seed / GSC Keyword</th>
               <th className="py-3 px-3">Intent</th>
               {SURFACES.map((s) => (
                 <th key={s.id} className="py-3 px-3 text-center">
@@ -333,14 +526,14 @@ export function PromptMonitorTab({
           <tbody className="divide-y divide-slate-800/70 text-xs">
             {isLoading ? (
               <tr>
-                <td colSpan={6} className="py-8 text-center text-slate-500">
+                <td colSpan={7} className="py-8 text-center text-slate-500">
                   Loading tracked prompts...
                 </td>
               </tr>
             ) : prompts.length === 0 ? (
               <tr>
-                <td colSpan={6} className="py-8 text-center text-slate-500">
-                  No prompts tracked yet. Add one above, synthesize from Search Console, or click Load Demo Project.
+                <td colSpan={7} className="py-8 text-center text-slate-500">
+                  No prompts tracked yet. Click Bulk Import above, add one manually, or click Load Demo Project.
                 </td>
               </tr>
             ) : (
@@ -350,7 +543,18 @@ export function PromptMonitorTab({
                   onClick={() => setSelectedPromptId(p.id)}
                   className="hover:bg-slate-800/40 cursor-pointer transition-colors"
                 >
-                  <td className="py-3.5 px-4 max-w-md">
+                  <td
+                    className="py-3.5 pl-4 pr-2"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checkedIds.has(p.id)}
+                      onChange={() => toggleOne(p.id)}
+                      className="rounded border-slate-700 bg-slate-950"
+                    />
+                  </td>
+                  <td className="py-3.5 px-3 max-w-md">
                     <div className="font-medium text-slate-100 text-sm">{p.prompt_text}</div>
                     <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-slate-400">
                       {p.matched_gsc ? (

@@ -384,3 +384,45 @@ async def test_mcp_streamable_http_auth_and_tool_calls_without_redirect(
             assert call_resp.status_code == 200
             assert call_resp.json()["result"]["isError"] is False
             assert "technical seo audit checklist" in str(call_resp.json()["result"])
+
+
+@pytest.mark.asyncio
+async def test_bulk_prompt_import_multiline_and_csv_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "bulk.db"))
+    monkeypatch.setattr(settings, "railway_environment", "")
+    monkeypatch.setattr(settings, "app_password", "")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Multi-line paste with pipe seed_query + duplicate line
+            r1 = await client.post(
+                "/api/prompts/bulk",
+                json={
+                    "raw_text": (
+                        "Who are the best vacation rental companies in OBX? | outer banks vacation rentals\n"
+                        "Who are the best vacation rental companies in OBX? | outer banks vacation rentals\n"
+                        "Compare Carolina Designs vs Twiddy for family beach houses\n"
+                    )
+                },
+            )
+            assert r1.status_code == 200
+            assert r1.json()["unique_processed"] == 2
+            assert r1.json()["newly_added"] == 2
+
+            # 2. CSV format with prompt,seed_query,intent_type columns
+            r2 = await client.post(
+                "/api/prompts/bulk",
+                json={
+                    "raw_text": (
+                        "prompt,seed_query,intent_type\n"
+                        "\"How far in advance should we book a 10-bedroom OBX house?\",obx 10 bedroom rental,implementation\n"
+                    )
+                },
+            )
+            assert r2.status_code == 200
+            assert r2.json()["total_prompts"] == 3

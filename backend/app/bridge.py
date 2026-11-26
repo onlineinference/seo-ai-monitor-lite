@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
 from typing import Any
@@ -98,31 +100,35 @@ async def ensure_semantic_embeddings(max_gsc_queries: int = 250) -> int:
     if not candidates:
         return 0
 
-    items = list(candidates.items())[:300]
+    all_items = list(candidates.items())[:1000]
+    total_inserted = 0
     try:
         client = AsyncOpenAI(api_key=settings.openai_api_key)
-        resp = await client.embeddings.create(
-            model="text-embedding-3-small",
-            input=[orig for _, orig in items],
-        )
-        inserts = [
-            (norm_k, np.asarray(emb_item.embedding, dtype=np.float32).tobytes())
-            for (norm_k, _), emb_item in zip(items, resp.data)
-        ]
-        with get_conn() as conn:
-            conn.executemany(
-                """
-                INSERT INTO text_embeddings (normalized_text, vector_blob, updated_at)
-                VALUES (?, ?, datetime('now'))
-                ON CONFLICT(normalized_text) DO UPDATE SET
-                    vector_blob = excluded.vector_blob,
-                    updated_at = datetime('now')
-                """,
-                inserts,
+        for offset in range(0, len(all_items), 200):
+            batch = all_items[offset : offset + 200]
+            resp = await client.embeddings.create(
+                model="text-embedding-3-small",
+                input=[orig for _, orig in batch],
             )
-        return len(inserts)
+            inserts = [
+                (norm_k, np.asarray(emb_item.embedding, dtype=np.float32).tobytes())
+                for (norm_k, _), emb_item in zip(batch, resp.data)
+            ]
+            with get_conn() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO text_embeddings (normalized_text, vector_blob, updated_at)
+                    VALUES (?, ?, datetime('now'))
+                    ON CONFLICT(normalized_text) DO UPDATE SET
+                        vector_blob = excluded.vector_blob,
+                        updated_at = datetime('now')
+                    """,
+                    inserts,
+                )
+            total_inserted += len(inserts)
+        return total_inserted
     except Exception:
-        return 0
+        return total_inserted
 
 
 def _load_aggregated_gsc_queries() -> list[dict[str, Any]]:
@@ -836,3 +842,124 @@ async def synthesize_prompts_from_gsc(
 
     await ensure_semantic_embeddings()
     return {"generated": generated, "saved_count": len(saved)}
+
+
+VALID_INTENTS = {"evaluation", "comparison", "best_for", "implementation"}
+
+
+def infer_prompt_intent(text: str, default_intent: str = "evaluation") -> str:
+    low = text.lower()
+    if any(w in low for w in (" vs ", "versus", "compare", "stack up", "alternatives", "difference between")):
+        return "comparison"
+    if any(w in low for w in ("best ", "top ", "top-rated", "most reputable", "most trusted", "recommended", "who are the best", "which ")):
+        return "best_for"
+    if any(w in low for w in ("how do i", "how far in advance", "when do ", "how early", "tips on", "where do i even start", "what's the deal")):
+        return "implementation"
+    return default_intent if default_intent in VALID_INTENTS else "evaluation"
+
+
+def parse_bulk_prompts_text(raw_text: str, default_intent: str = "evaluation") -> list[dict[str, str]]:
+    """Parses either a CSV (prompt,seed_query,intent_type) or newline/pipe-delimited prompt lines."""
+    cleaned = raw_text.lstrip("\ufeff").strip()
+    if not cleaned:
+        return []
+
+    lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return []
+
+    first_lower = lines[0].strip().lower()
+    # Check if input has a CSV header row
+    has_csv_header = any(
+        first_lower == h or first_lower.startswith(f"{h},") or f",{h}" in first_lower
+        for h in ("prompt", "prompt_text", "prompts", "question")
+    )
+
+    parsed_items: list[dict[str, str]] = []
+    if has_csv_header:
+        reader = csv.DictReader(io.StringIO(cleaned))
+        headers = {h.strip().lower(): h for h in (reader.fieldnames or []) if h}
+        p_col = next((headers[c] for c in ("prompt", "prompt_text", "prompts", "question") if c in headers), None)
+        s_col = next((headers[c] for c in ("seed_query", "seed", "keyword", "gsc_query", "query") if c in headers), None)
+        i_col = next((headers[c] for c in ("intent_type", "intent", "category") if c in headers), None)
+        if p_col:
+            for row in reader:
+                ptxt = " ".join(str(row.get(p_col) or "").split())
+                if not ptxt:
+                    continue
+                seed = " ".join(str(row.get(s_col) or "").split()) if s_col else ""
+                raw_intent = str(row.get(i_col) or "").strip().lower().replace(" ", "_") if i_col else ""
+                intent = raw_intent if raw_intent in VALID_INTENTS else infer_prompt_intent(ptxt, default_intent)
+                parsed_items.append({"prompt_text": ptxt, "seed_query": seed, "intent_type": intent})
+            return parsed_items
+
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if "|" in ln:
+            parts = [p.strip() for p in ln.split("|")]
+            ptxt = " ".join(parts[0].split())
+            seed = " ".join(parts[1].split()) if len(parts) >= 2 else ""
+            raw_intent = parts[2].lower().replace(" ", "_") if len(parts) >= 3 else ""
+            intent = raw_intent if raw_intent in VALID_INTENTS else infer_prompt_intent(ptxt, default_intent)
+        else:
+            ptxt = " ".join(ln.split())
+            seed = ""
+            intent = infer_prompt_intent(ptxt, default_intent)
+        if ptxt:
+            parsed_items.append({"prompt_text": ptxt, "seed_query": seed, "intent_type": intent})
+
+    return parsed_items
+
+
+async def bulk_upsert_prompts(
+    items: list[dict[str, Any]],
+    *,
+    default_intent: str = "evaluation",
+    source: str = "bulk",
+) -> dict[str, Any]:
+    if len(items) > 1000:
+        raise ValueError("Bulk import is capped at 1,000 prompts per batch.")
+
+    deduped: list[tuple[str, str, str, str]] = []
+    seen_lower: set[str] = set()
+    for item in items:
+        ptxt = " ".join(str(item.get("prompt_text") or "").split())
+        if not ptxt:
+            continue
+        key = ptxt.lower()
+        if key in seen_lower:
+            continue
+        seen_lower.add(key)
+        seed = " ".join(str(item.get("seed_query") or "").split())
+        raw_intent = str(item.get("intent_type") or "").strip().lower().replace(" ", "_")
+        intent = raw_intent if raw_intent in VALID_INTENTS else infer_prompt_intent(ptxt, default_intent)
+        deduped.append((ptxt, intent, seed, source))
+
+    if not deduped:
+        raise ValueError("No valid prompts found to import.")
+
+    with get_conn() as conn:
+        before_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM prompts").fetchone()["cnt"])
+        conn.executemany(
+            """
+            INSERT INTO prompts (prompt_text, intent_type, seed_query, source)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(prompt_text) DO UPDATE SET
+                intent_type = excluded.intent_type,
+                seed_query = CASE WHEN excluded.seed_query != '' THEN excluded.seed_query ELSE prompts.seed_query END
+            """,
+            deduped,
+        )
+        after_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM prompts").fetchone()["cnt"])
+
+    await ensure_semantic_embeddings()
+    newly_added = max(0, after_cnt - before_cnt)
+    return {
+        "submitted_count": len(items),
+        "unique_processed": len(deduped),
+        "newly_added": newly_added,
+        "updated_or_existing": len(deduped) - newly_added,
+        "total_prompts": after_cnt,
+    }

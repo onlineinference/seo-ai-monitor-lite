@@ -135,6 +135,14 @@ export const api = {
   getPrompts: () => req<PromptsMatrixResponse>("/api/prompts"),
   addPrompt: (payload: { prompt_text: string; intent_type: string; seed_query?: string }) =>
     req<any>("/api/prompts", { method: "POST", body: JSON.stringify(payload) }),
+  bulkAddPrompts: (payload: { raw_text: string; default_intent?: string }) =>
+    req<{
+      submitted_count: number;
+      unique_processed: number;
+      newly_added: number;
+      updated_or_existing: number;
+      total_prompts: number;
+    }>("/api/prompts/bulk", { method: "POST", body: JSON.stringify(payload) }),
   deletePrompt: (id: number) => req<any>(`/api/prompts/${id}`, { method: "DELETE" }),
   getPromptDetail: (id: number) => req<any>(`/api/prompts/${id}`),
   runPrompts: (promptIds?: number[], surfaces?: string[]) =>

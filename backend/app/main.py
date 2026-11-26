@@ -34,11 +34,13 @@ from app.auth import (
     verify_passcode,
 )
 from app.bridge import (
+    bulk_upsert_prompts,
     compute_opportunities,
     ensure_semantic_embeddings,
     get_keyword_bridge,
     get_prompt_detail,
     list_prompts_matrix,
+    parse_bulk_prompts_text,
     synthesize_prompts_from_gsc,
 )
 from app.config import get_settings, redact_secrets
@@ -137,6 +139,12 @@ class CreatePromptPayload(BaseModel):
     prompt_text: str
     intent_type: str = "evaluation"
     seed_query: str = ""
+
+
+class BulkPromptsPayload(BaseModel):
+    raw_text: str = ""
+    items: list[CreatePromptPayload] = Field(default_factory=list)
+    default_intent: str = "evaluation"
 
 
 class RunPromptsPayload(BaseModel):
@@ -271,6 +279,17 @@ async def add_prompt(payload: CreatePromptPayload) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM prompts WHERE prompt_text = ?", (text,)).fetchone()
     await ensure_semantic_embeddings()
     return dict(row) if row else {}
+
+
+@app.post("/api/prompts/bulk", dependencies=[Depends(verify_passcode)])
+async def bulk_add_prompts_route(payload: BulkPromptsPayload) -> dict[str, Any]:
+    merged: list[dict[str, Any]] = [item.model_dump() for item in payload.items]
+    if payload.raw_text.strip():
+        merged.extend(parse_bulk_prompts_text(payload.raw_text, default_intent=payload.default_intent))
+    try:
+        return await bulk_upsert_prompts(merged, default_intent=payload.default_intent, source="bulk")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.delete("/api/prompts/{prompt_id}", dependencies=[Depends(verify_passcode)])

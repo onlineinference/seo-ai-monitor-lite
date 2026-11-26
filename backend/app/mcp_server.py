@@ -17,11 +17,13 @@ from app.auth import (
     safe_passcode_match,
 )
 from app.bridge import (
+    bulk_upsert_prompts,
     compute_opportunities,
     ensure_semantic_embeddings,
     get_keyword_bridge,
     get_prompt_detail,
     list_prompts_matrix,
+    parse_bulk_prompts_text,
     synthesize_prompts_from_gsc,
 )
 from app.config import get_settings, redact_secrets
@@ -179,6 +181,19 @@ async def list_tracked_prompts(prompt_id: int | None = None) -> dict[str, Any]:
     if prompt_id is not None:
         return get_prompt_detail(prompt_id)
     return list_prompts_matrix()
+
+
+@mcp.tool()
+async def bulk_add_prompts(
+    prompts: list[str] | None = None,
+    raw_text: str = "",
+    default_intent: str = "evaluation",
+) -> dict[str, Any]:
+    """Bulk import multiple prompts (either a list of prompt strings or newline/CSV raw_text) with automatic deduplication and GSC semantic matching."""
+    merged: list[dict[str, Any]] = [{"prompt_text": p} for p in (prompts or []) if p.strip()]
+    if raw_text.strip():
+        merged.extend(parse_bulk_prompts_text(raw_text, default_intent=default_intent))
+    return await bulk_upsert_prompts(merged, default_intent=default_intent, source="mcp")
 
 
 @mcp.tool()
