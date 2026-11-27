@@ -10,8 +10,13 @@ import numpy as np
 from openai import AsyncOpenAI
 
 from app.config import get_settings
-from app.db import get_brand_profile, get_conn, jloads
+from app.db import get_active_calibration, get_brand_profile, get_conn, jloads
 from app.gsc import get_gsc_data_mode
+from app.weave_ops import (
+    ensure_bridge_trace_logged,
+    load_annotations_lookup,
+    make_bridge_target_key,
+)
 
 STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "best", "by", "for", "from",
@@ -59,6 +64,31 @@ def _load_embedding_vectors() -> dict[str, np.ndarray]:
             if norm > 0:
                 out[str(r["normalized_text"])] = arr / norm
     return out
+
+
+def compute_pair_embedding_cosine(text_a: str, text_b: str) -> float | None:
+    na = text_a.strip().lower()
+    nb = text_b.strip().lower()
+    if not na or not nb:
+        return None
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT normalized_text, vector_blob FROM text_embeddings WHERE normalized_text IN (?, ?)",
+            (na, nb),
+        ).fetchall()
+    vecs: dict[str, np.ndarray] = {}
+    for r in rows:
+        blob = r["vector_blob"]
+        if blob:
+            arr = np.frombuffer(blob, dtype=np.float32)
+            norm = float(np.linalg.norm(arr))
+            if norm > 0:
+                vecs[str(r["normalized_text"])] = arr / norm
+    va = vecs.get(na)
+    vb = vecs.get(nb)
+    if va is not None and vb is not None and va.shape[0] == vb.shape[0]:
+        return round(float(np.dot(va, vb)), 4)
+    return None
 
 
 async def ensure_semantic_embeddings(max_gsc_queries: int = 500) -> int:
@@ -342,20 +372,34 @@ class _GscMatchIndex:
             np.vstack(emb_rows) if emb_rows else None
         )
 
+        cal = get_active_calibration()
+        self.default_min_token = float(cal.get("min_token_score", 0.48))
+        self.default_min_emb = float(cal.get("min_embedding_score", 0.78))
+        self.default_veto_floor = float(cal.get("embedding_veto_floor", 0.70))
+        _, bridge_anns = load_annotations_lookup()
+        self.suppressed_keys = {
+            k for k, ann in bridge_anns.items() if ann.get("bridge_verdict") == "wrong_intent"
+        }
+
     def match(
         self,
         target_text: str,
         *,
-        min_token_score: float = 0.48,
-        min_embedding_score: float = 0.78,
+        min_token_score: float | None = None,
+        min_embedding_score: float | None = None,
+        embedding_veto_floor: float | None = None,
     ) -> dict[str, Any] | None:
         if not target_text.strip() or not self.gsc_queries:
             return None
         norm = target_text.strip().lower()
+        eff_tok = self.default_min_token if min_token_score is None else min_token_score
+        eff_emb = self.default_min_emb if min_embedding_score is None else min_embedding_score
+        eff_veto = self.default_veto_floor if embedding_veto_floor is None else embedding_veto_floor
 
         exact = self.exact_map.get(norm)
         if exact is not None:
-            return {**exact, "similarity": 1.0, "match_method": "exact"}
+            if make_bridge_target_key(norm, exact["normalized_query"]) not in self.suppressed_keys:
+                return {**exact, "similarity": 1.0, "match_method": "exact"}
 
         best_idx: int | None = None
         best_score = 0.0
@@ -370,16 +414,19 @@ class _GscMatchIndex:
                 cand_indices.add(q_idx)
 
         for q_idx in cand_indices:
+            cand_norm = self.gsc_queries[q_idx]["normalized_query"]
+            if make_bridge_target_key(norm, cand_norm) in self.suppressed_keys:
+                continue
             tok_sim = _token_similarity_sets(t_toks, self.tokens_by_idx[q_idx])
-            if tok_sim >= min_token_score and tok_sim > best_score:
+            if tok_sim >= eff_tok and tok_sim > best_score:
                 # If both strings have semantic embeddings, veto noisy lexical overlaps
                 # (e.g. "kayak paddleboard rentals" vs "outer banks rentals" house rentals)
                 if t_vec is not None:
-                    g_vec = self.vec_map.get(self.gsc_queries[q_idx]["normalized_query"])
+                    g_vec = self.vec_map.get(cand_norm)
                     if (
                         g_vec is not None
                         and g_vec.shape[0] == t_vec.shape[0]
-                        and float(np.dot(g_vec, t_vec)) < 0.70
+                        and float(np.dot(g_vec, t_vec)) < eff_veto
                     ):
                         continue
                 best_score = tok_sim
@@ -393,12 +440,19 @@ class _GscMatchIndex:
             and self.emb_matrix.shape[1] == t_vec.shape[0]
         ):
             sims = self.emb_matrix @ t_vec
-            max_pos = int(np.argmax(sims))
-            max_cos = float(sims[max_pos])
-            if max_cos >= min_embedding_score and max_cos > best_score:
+            order = np.argsort(sims)[::-1]
+            for pos_i in order[:5]:
+                max_cos = float(sims[int(pos_i)])
+                if max_cos < eff_emb or max_cos <= best_score:
+                    break
+                cand_q_idx = self.emb_query_indices[int(pos_i)]
+                cand_norm = self.gsc_queries[cand_q_idx]["normalized_query"]
+                if make_bridge_target_key(norm, cand_norm) in self.suppressed_keys:
+                    continue
                 best_score = round(max_cos, 4)
-                best_idx = self.emb_query_indices[max_pos]
+                best_idx = cand_q_idx
                 best_method = "embedding"
+                break
 
         if best_idx is not None:
             return {
@@ -413,8 +467,8 @@ def match_text_to_gsc(
     target_text: str,
     gsc_queries: list[dict[str, Any]],
     vec_map: dict[str, np.ndarray] | None = None,
-    min_token_score: float = 0.48,
-    min_embedding_score: float = 0.78,
+    min_token_score: float | None = None,
+    min_embedding_score: float | None = None,
 ) -> dict[str, Any] | None:
     """Matches a fan-out search query or prompt to the closest GSC query via exact, unit-normalized cosine, or token overlap."""
     return _GscMatchIndex(gsc_queries, vec_map).match(
@@ -424,7 +478,21 @@ def match_text_to_gsc(
     )
 
 
+def _load_bridge_trace_lookup() -> dict[str, str]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT source_norm, normalized_query, weave_trace_url FROM bridge_match_traces WHERE weave_trace_url != '' ORDER BY scorer_version ASC"
+        ).fetchall()
+    out: dict[str, str] = {}
+    for r in rows:
+        out[make_bridge_target_key(str(r["source_norm"]), str(r["normalized_query"]))] = str(
+            r["weave_trace_url"]
+        )
+    return out
+
+
 def _latest_runs_by_prompt() -> dict[int, dict[str, dict[str, Any]]]:
+    surface_ann_by_run, _ = load_annotations_lookup()
     with get_conn() as conn:
         rows = conn.execute(
             """
@@ -441,8 +509,18 @@ def _latest_runs_by_prompt() -> dict[int, dict[str, dict[str, Any]]]:
     by_prompt: dict[int, dict[str, dict[str, Any]]] = {}
     for r in rows:
         pid = int(r["prompt_id"])
+        rid = int(r["id"])
+        ann = surface_ann_by_run.get(rid)
+        model_framing = str(
+            r["framing"] or ("neutral_mention" if r["brand_mentioned"] else "not_mentioned")
+        )
+        eff_framing = (
+            str(ann["human_framing"])
+            if ann and ann.get("human_framing")
+            else model_framing
+        )
         by_prompt.setdefault(pid, {})[str(r["surface"])] = {
-            "id": int(r["id"]),
+            "id": rid,
             "prompt_id": pid,
             "surface": str(r["surface"]),
             "model_version": str(r["model_version"]),
@@ -457,6 +535,13 @@ def _latest_runs_by_prompt() -> dict[int, dict[str, dict[str, Any]]]:
             "rank_display": r["rank_display"],
             "brand_cited": bool(r["brand_cited"]),
             "brand_organic_position": r["brand_organic_position"],
+            "framing": eff_framing,
+            "model_framing": model_framing,
+            "framing_rationale": str(r["framing_rationale"] or ""),
+            "weave_call_id": str(r["weave_call_id"] or ""),
+            "weave_trace_url": str(r["weave_trace_url"] or ""),
+            "human_verified": bool(ann),
+            "human_annotation": ann,
             "citations": jloads(r["citations_json"], []),
             "fanout_queries": jloads(r["fanout_queries_json"], []),
             "organic_top10": jloads(r["organic_top10_json"], []),
@@ -480,6 +565,8 @@ def _compact_prompt_surfaces(p_surfaces: dict[str, dict[str, Any]]) -> dict[str,
             "brand_cited": run["brand_cited"],
             "rank_display": run["rank_display"],
             "brand_organic_position": run["brand_organic_position"],
+            "framing": run.get("framing", "not_mentioned"),
+            "human_verified": bool(run.get("human_verified")),
         }
     return compact
 
@@ -519,6 +606,7 @@ def list_prompts_matrix() -> dict[str, Any]:
                 surface_totals[s_name]["cited"] += 1
 
             compact_surfaces[s_name] = {
+                "id": run["id"],
                 "has_surface_answer": run["has_surface_answer"],
                 "queried_text": run["queried_text"],
                 "brand_mentioned": run["brand_mentioned"],
@@ -526,6 +614,9 @@ def list_prompts_matrix() -> dict[str, Any]:
                 "rank_display": run["rank_display"],
                 "brand_cited": run["brand_cited"],
                 "brand_organic_position": run["brand_organic_position"],
+                "framing": run["framing"],
+                "human_verified": run["human_verified"],
+                "weave_trace_url": run["weave_trace_url"],
                 "citation_count": len(run["citations"]),
                 "fanout_count": len(run["fanout_queries"]),
                 "created_at": run["created_at"],
@@ -578,6 +669,8 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
     vec_map = _load_embedding_vectors()
     matcher = _GscMatchIndex(gsc_queries, vec_map)
     latest_map = _latest_runs_by_prompt()
+    _, bridge_anns = load_annotations_lookup()
+    bridge_traces = _load_bridge_trace_lookup()
 
     with get_conn() as conn:
         prow = conn.execute("SELECT * FROM prompts WHERE id = ?", (prompt_id,)).fetchone()
@@ -588,10 +681,12 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
     for run in surfaces_detail.values():
         enriched_fanouts: list[dict[str, Any]] = []
         for fq in run.get("fanout_queries") or []:
-            m = matcher.match(str(fq))
+            fq_str = str(fq)
+            m = matcher.match(fq_str)
+            tkey = make_bridge_target_key(fq_str, m["normalized_query"]) if m else ""
             enriched_fanouts.append(
                 {
-                    "query_text": str(fq),
+                    "query_text": fq_str,
                     "matched_gsc": (
                         {
                             "query": m["query"],
@@ -601,6 +696,9 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
                             "avg_position": m["avg_position"],
                             "similarity": m["similarity"],
                             "match_method": m["match_method"],
+                            "target_key": tkey,
+                            "weave_trace_url": bridge_traces.get(tkey, ""),
+                            "human_annotation": bridge_anns.get(tkey),
                         }
                         if m
                         else None
@@ -609,7 +707,17 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
             )
         run["fanout_details"] = enriched_fanouts
 
-    matched_gsc = matcher.match(str(prow["seed_query"] or prow["prompt_text"]))
+    source_text = str(prow["seed_query"] or prow["prompt_text"])
+    matched_gsc = matcher.match(source_text)
+    if matched_gsc:
+        pkey = make_bridge_target_key(source_text, matched_gsc["normalized_query"])
+        matched_gsc = {
+            **matched_gsc,
+            "source_text": source_text,
+            "target_key": pkey,
+            "weave_trace_url": bridge_traces.get(pkey, ""),
+            "human_annotation": bridge_anns.get(pkey),
+        }
     return {
         "id": int(prow["id"]),
         "prompt_text": str(prow["prompt_text"]),
@@ -628,6 +736,8 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
     vec_map = _load_embedding_vectors()
     matcher = _GscMatchIndex(gsc_queries, vec_map)
     latest_map = _latest_runs_by_prompt()
+    _, bridge_anns = load_annotations_lookup()
+    bridge_traces = _load_bridge_trace_lookup()
 
     brand = get_brand_profile()
     brand_phrases = [
@@ -699,16 +809,22 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
             "surfaces": compact_surf,
         }
 
-        m_prompt = matcher.match(seed_q or ptxt)
+        source_text = seed_q or ptxt
+        m_prompt = matcher.match(source_text)
         if m_prompt:
+            pkey = make_bridge_target_key(source_text, m_prompt["normalized_query"])
             prompts_by_gsc.setdefault(m_prompt["normalized_query"], []).append(
                 {
                     "prompt_id": pid,
                     "prompt_text": ptxt,
                     "intent_type": intent,
                     "seed_query": seed_q,
+                    "source_text": source_text,
                     "match_method": m_prompt["match_method"],
                     "similarity": m_prompt["similarity"],
+                    "target_key": pkey,
+                    "weave_trace_url": bridge_traces.get(pkey, ""),
+                    "human_annotation": bridge_anns.get(pkey),
                     "surfaces": compact_surf,
                 }
             )
@@ -733,6 +849,7 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
                 fq_str = str(fq)
                 m = matcher.match(fq_str)
                 if m:
+                    fkey = make_bridge_target_key(fq_str, m["normalized_query"])
                     fanouts_by_gsc.setdefault(m["normalized_query"], []).append(
                         {
                             "fanout_query": fq_str,
@@ -741,6 +858,9 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
                             "prompt_text": ptxt,
                             "match_method": m["match_method"],
                             "similarity": m["similarity"],
+                            "target_key": fkey,
+                            "weave_trace_url": bridge_traces.get(fkey, ""),
+                            "human_annotation": bridge_anns.get(fkey),
                         }
                     )
                 fanout_matches.append(
@@ -1405,3 +1525,64 @@ async def bulk_upsert_prompts(
         "updated_or_existing": len(deduped) - newly_added,
         "total_prompts": after_cnt,
     }
+
+
+def trace_sample_bridge_matches(limit: int = 25) -> int:
+    """Logs up to `limit` non-exact prompt/fan-out -> GSC query candidate pairs into Weave for human grading."""
+    gsc_queries = _load_aggregated_gsc_queries()
+    vec_map = _load_embedding_vectors()
+    matcher = _GscMatchIndex(gsc_queries, vec_map)
+    latest_map = _latest_runs_by_prompt()
+
+    with get_conn() as conn:
+        prompt_rows = conn.execute("SELECT id, prompt_text, seed_query FROM prompts ORDER BY id ASC").fetchall()
+
+    candidates: list[tuple[str, str, dict[str, Any]]] = []
+    seen_keys: set[str] = set()
+
+    for p in prompt_rows:
+        src = str(p["seed_query"] or p["prompt_text"])
+        m = matcher.match(src)
+        if m and m["match_method"] != "exact":
+            key = make_bridge_target_key(src, m["normalized_query"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                candidates.append(("prompt", src, m))
+
+    for surf_dict in latest_map.values():
+        for run in surf_dict.values():
+            for fq in run.get("fanout_queries") or []:
+                fq_str = str(fq)
+                m = matcher.match(fq_str)
+                if m and m["match_method"] != "exact":
+                    key = make_bridge_target_key(fq_str, m["normalized_query"])
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        candidates.append(("fanout", fq_str, m))
+
+    logged = 0
+    for source_kind, src_txt, m in candidates[: max(1, limit)]:
+        na = src_txt.strip().lower()
+        nb = m["normalized_query"]
+        va = vec_map.get(na)
+        vb = vec_map.get(nb)
+        emb_cos = (
+            round(float(np.dot(va, vb)), 4)
+            if va is not None and vb is not None and va.shape[0] == vb.shape[0]
+            else None
+        )
+        tok_sim = round(_token_similarity_sets(_content_tokens(na), _content_tokens(nb)), 4)
+        cid, _ = ensure_bridge_trace_logged(
+            source_text=src_txt,
+            source_kind=source_kind,
+            candidate_gsc_query=m["query"],
+            top_page=m.get("top_page", ""),
+            match_method=m["match_method"],
+            similarity=float(m["similarity"]),
+            token_similarity=tok_sim,
+            embedding_cosine=emb_cos,
+        )
+        if cid:
+            logged += 1
+    return logged
+

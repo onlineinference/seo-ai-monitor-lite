@@ -5,6 +5,7 @@ from typing import Any
 
 from app.db import get_conn, init_db, save_brand_profile
 from app.scorer import canonicalize_url, score_surface_response
+from app.weave_ops import _heuristic_brand_framing
 
 DEMO_GSC_ROWS = [
     ("2026-11-01", "technical seo audit checklist", "https://acme-seo.io/guides/technical-seo-audit", 98, 1240, 0.0790, 3.2),
@@ -30,6 +31,12 @@ def load_demo_project() -> dict[str, Any]:
     """Loads a realistic SEO SaaS demo brand, GSC API-shaped dataset, SERP keyword signals, and 3-surface prompt runs."""
     init_db()
     with get_conn() as conn:
+        conn.execute("DELETE FROM human_annotations")
+        conn.execute("DELETE FROM bridge_match_traces")
+        conn.execute("DELETE FROM calibration_versions WHERE version_id > 0")
+        conn.execute(
+            "UPDATE calibration_versions SET domain_overrides_json = '{}', framing_few_shots_json = '[]', canary_prompt_ids_json = '[]', is_active = 1 WHERE version_id = 0"
+        )
         conn.execute("DELETE FROM prompt_runs")
         conn.execute("DELETE FROM prompts")
         conn.execute("DELETE FROM gsc_rows")
@@ -334,7 +341,9 @@ def load_demo_project() -> dict[str, Any]:
                     citations=s_data["citations"],
                     organic_top10=s_data.get("organic", []),
                     brand=brand,
+                    domain_overrides={},
                 )
+                framing, rationale = _heuristic_brand_framing(s_data["md"], scored)
                 conn.execute(
                     """
                     INSERT INTO prompt_runs (
@@ -342,9 +351,9 @@ def load_demo_project() -> dict[str, Any]:
                         brand_mentioned, brand_rank, explicit_list_rank, mention_order,
                         competitor_mention_count, rank_display, brand_cited, brand_organic_position,
                         citations_json, fanout_queries_json, organic_top10_json,
-                        paa_questions_json, serp_features_json, latency_ms
+                        paa_questions_json, serp_features_json, framing, framing_rationale, latency_ms
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pid,
@@ -366,6 +375,8 @@ def load_demo_project() -> dict[str, Any]:
                         json.dumps(s_data.get("organic", [])),
                         json.dumps([]),
                         json.dumps(["ai_overview", "people_also_ask"] if s_name == "ai_overview" else [s_name]),
+                        framing if s_data["has_aio"] else "not_mentioned",
+                        rationale if s_data["has_aio"] else "",
                         1150,
                     ),
                 )

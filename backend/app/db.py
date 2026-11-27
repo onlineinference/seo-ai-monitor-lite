@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS prompt_runs (
     organic_top10_json TEXT NOT NULL DEFAULT '[]',
     paa_questions_json TEXT NOT NULL DEFAULT '[]',
     serp_features_json TEXT NOT NULL DEFAULT '[]',
+    framing TEXT NOT NULL DEFAULT 'not_mentioned',
+    framing_rationale TEXT NOT NULL DEFAULT '',
+    weave_call_id TEXT NOT NULL DEFAULT '',
+    weave_trace_url TEXT NOT NULL DEFAULT '',
     latency_ms INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -98,6 +102,62 @@ CREATE TABLE IF NOT EXISTS text_embeddings (
     vector_blob BLOB NOT NULL,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS bridge_match_traces (
+    source_norm TEXT NOT NULL,
+    normalized_query TEXT NOT NULL,
+    scorer_version INTEGER NOT NULL DEFAULT 0,
+    source_text TEXT NOT NULL DEFAULT '',
+    source_kind TEXT NOT NULL DEFAULT 'fanout',
+    matched_query TEXT NOT NULL DEFAULT '',
+    top_page TEXT NOT NULL DEFAULT '',
+    match_method TEXT NOT NULL DEFAULT 'token',
+    similarity REAL NOT NULL DEFAULT 0.0,
+    embedding_cosine REAL,
+    weave_call_id TEXT NOT NULL DEFAULT '',
+    weave_trace_url TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (source_norm, normalized_query, scorer_version)
+);
+
+CREATE TABLE IF NOT EXISTS human_annotations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_type TEXT NOT NULL, -- 'surface_run' | 'bridge_match'
+    target_key TEXT NOT NULL UNIQUE, -- e.g. 'run:123' or 'bridge:<source_norm>::<normalized_query>'
+    prompt_run_id INTEGER,
+    source_text TEXT NOT NULL DEFAULT '',
+    candidate_query TEXT NOT NULL DEFAULT '',
+    weave_call_id TEXT NOT NULL DEFAULT '',
+    weave_feedback_ids_json TEXT NOT NULL DEFAULT '[]',
+    mention_rank_ok INTEGER,
+    citation_bucket_ok INTEGER,
+    human_framing TEXT,
+    bridge_verdict TEXT, -- 'same_intent' | 'related_but_broad' | 'wrong_intent'
+    domain_override_json TEXT NOT NULL DEFAULT '{}',
+    note TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'app', -- 'app' | 'weave_ui'
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_human_annotations_call_id
+    ON human_annotations(weave_call_id);
+
+CREATE TABLE IF NOT EXISTS calibration_versions (
+    version_id INTEGER PRIMARY KEY,
+    label TEXT NOT NULL,
+    min_embedding_score REAL NOT NULL DEFAULT 0.78,
+    min_token_score REAL NOT NULL DEFAULT 0.48,
+    embedding_veto_floor REAL NOT NULL DEFAULT 0.70,
+    domain_overrides_json TEXT NOT NULL DEFAULT '{}',
+    framing_few_shots_json TEXT NOT NULL DEFAULT '[]',
+    canary_prompt_ids_json TEXT NOT NULL DEFAULT '[]',
+    cohort_dataset_refs_json TEXT NOT NULL DEFAULT '{}',
+    eval_summary_json TEXT NOT NULL DEFAULT '{}',
+    weave_eval_url TEXT NOT NULL DEFAULT '',
+    regression_blocked INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -127,7 +187,24 @@ def init_db() -> None:
         _ensure_column(conn, "prompt_runs", "mention_order", "INTEGER")
         _ensure_column(conn, "prompt_runs", "competitor_mention_count", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "prompt_runs", "rank_display", "TEXT")
+        _ensure_column(conn, "prompt_runs", "framing", "TEXT NOT NULL DEFAULT 'not_mentioned'")
+        _ensure_column(conn, "prompt_runs", "framing_rationale", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "prompt_runs", "weave_call_id", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "prompt_runs", "weave_trace_url", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "keyword_signals", "aio_brand_mentioned", "INTEGER")
+
+        cal_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM calibration_versions").fetchone()["cnt"]
+        if cal_cnt == 0:
+            conn.execute(
+                """
+                INSERT INTO calibration_versions (
+                    version_id, label, min_embedding_score, min_token_score,
+                    embedding_veto_floor, domain_overrides_json, framing_few_shots_json,
+                    is_active
+                )
+                VALUES (0, 'v0 (Factory Baseline)', 0.78, 0.48, 0.70, '{}', '[]', 1)
+                """
+            )
 
         cur = conn.execute("SELECT COUNT(*) AS cnt FROM brand_profile")
         if cur.fetchone()["cnt"] == 0:
@@ -224,3 +301,50 @@ def save_brand_profile(payload: dict[str, Any]) -> dict[str, Any]:
             ),
         )
     return get_brand_profile()
+
+
+def _serialize_calibration_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "version_id": int(row["version_id"]),
+        "label": str(row["label"]),
+        "min_embedding_score": float(row["min_embedding_score"]),
+        "min_token_score": float(row["min_token_score"]),
+        "embedding_veto_floor": float(row["embedding_veto_floor"]),
+        "domain_overrides": jloads(row["domain_overrides_json"], {}),
+        "framing_few_shots": jloads(row["framing_few_shots_json"], []),
+        "canary_prompt_ids": jloads(row["canary_prompt_ids_json"], []),
+        "cohort_dataset_refs": jloads(row["cohort_dataset_refs_json"], {}),
+        "eval_summary": jloads(row["eval_summary_json"], {}),
+        "weave_eval_url": str(row["weave_eval_url"] or ""),
+        "regression_blocked": bool(row["regression_blocked"]),
+        "is_active": bool(row["is_active"]),
+        "created_at": str(row["created_at"]),
+    }
+
+
+def get_active_calibration() -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM calibration_versions WHERE is_active = 1 ORDER BY version_id DESC LIMIT 1"
+        ).fetchone()
+        if not row:
+            row = conn.execute(
+                "SELECT * FROM calibration_versions ORDER BY version_id ASC LIMIT 1"
+            ).fetchone()
+    if not row:
+        init_db()
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM calibration_versions WHERE is_active = 1 ORDER BY version_id DESC LIMIT 1"
+            ).fetchone()
+    assert row is not None
+    return _serialize_calibration_row(row)
+
+
+def list_calibration_versions() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM calibration_versions ORDER BY version_id DESC"
+        ).fetchall()
+    return [_serialize_calibration_row(r) for r in rows]
+

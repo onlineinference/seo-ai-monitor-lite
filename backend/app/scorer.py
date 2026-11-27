@@ -99,10 +99,25 @@ def classify_domain_category(
     owned_domain: str,
     competitor_domains: set[str],
     url: str = "",
+    domain_overrides: dict[str, str] | None = None,
 ) -> str:
     if url and is_local_pack_url(url):
         return "local_pack"
     d = domain.lower().removeprefix("www.")
+    if domain_overrides is None:
+        try:
+            from app.config import get_settings
+            from app.db import get_active_calibration
+
+            if get_settings().resolved_sqlite_path().exists():
+                domain_overrides = get_active_calibration().get("domain_overrides") or {}
+        except Exception:
+            domain_overrides = {}
+    if domain_overrides:
+        for ov_dom, ov_cat in domain_overrides.items():
+            clean_ov = extract_domain(ov_dom)
+            if clean_ov and clean_ov != "unknown" and (d == clean_ov or d.endswith(f".{clean_ov}")):
+                return str(ov_cat)
     owned = extract_domain(owned_domain)
     if owned and owned != "unknown" and (d == owned or d.endswith(f".{owned}")):
         return "owned"
@@ -150,8 +165,16 @@ def score_surface_response(
     citations: list[dict[str, Any]],
     organic_top10: list[dict[str, Any]],
     brand: dict[str, Any],
+    domain_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Deterministic brand mention, explicit list rank vs. mention order, citation category, and organic rank."""
+    if domain_overrides is None:
+        try:
+            from app.db import get_active_calibration
+
+            domain_overrides = get_active_calibration().get("domain_overrides") or {}
+        except Exception:
+            domain_overrides = {}
     owned_domain = extract_domain(brand.get("domain", ""))
     aliases = [str(a) for a in (brand.get("aliases") or []) if a]
     competitors = brand.get("competitors") or []
@@ -211,7 +234,13 @@ def score_surface_response(
         raw_url = str(cit.get("url") or cit.get("canonical_url") or "")
         canon = canonicalize_url(raw_url)
         dom = extract_domain(raw_url, str(cit.get("title") or ""))
-        category = classify_domain_category(dom, owned_domain, comp_domains, url=raw_url)
+        category = classify_domain_category(
+            dom,
+            owned_domain,
+            comp_domains,
+            url=raw_url,
+            domain_overrides=domain_overrides,
+        )
         if category == "owned":
             owned_citation_count += 1
         categorized_citations.append(

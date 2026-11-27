@@ -35,6 +35,13 @@ from app.surfaces import (
     enrich_query_serp_signals,
     run_and_save_prompt_surfaces,
 )
+from app.weave_ops import (
+    activate_calibration_version,
+    get_weave_calibration_state,
+    list_weave_disagreements,
+    record_human_feedback,
+    run_calibration_cycle,
+)
 
 
 class MCPPasscodeMiddleware:
@@ -267,6 +274,64 @@ async def run_live_prompt_check(
         else:
             results.append(item)
     return {"prompt_text": text, "results": results, "errors": errors}
+
+
+@mcp.tool()
+async def get_weave_state() -> dict[str, Any]:
+    """Return W&B Weave trace/eval status, active calibration version, bridge thresholds, domain overrides, Canary slice, and recent human grades."""
+    return get_weave_calibration_state()
+
+
+@mcp.tool()
+async def get_weave_disagreements() -> dict[str, Any]:
+    """List human-graded surface runs and Search Console bridge matches where human reviewers disagreed with the system scorer."""
+    return {"disagreements": list_weave_disagreements()}
+
+
+@mcp.tool()
+async def submit_weave_feedback(
+    target_type: str,
+    prompt_run_id: int | None = None,
+    mention_rank_ok: bool | None = None,
+    citation_bucket_ok: bool | None = None,
+    human_framing: str | None = None,
+    domain_override_domain: str = "",
+    domain_override_category: str = "",
+    source_text: str = "",
+    matched_gsc_query: str = "",
+    bridge_verdict: str | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Submit a human rating to W&B Weave + SQLite for a surface_run or bridge_match (immediately suppressing wrong_intent matches or fixing domain categories)."""
+    dom_ov: dict[str, str] = {}
+    if domain_override_domain.strip() and domain_override_category.strip():
+        dom_ov[domain_override_domain.strip()] = domain_override_category.strip()
+    return await record_human_feedback(
+        {
+            "target_type": target_type,
+            "prompt_run_id": prompt_run_id,
+            "mention_rank_ok": mention_rank_ok,
+            "citation_bucket_ok": citation_bucket_ok,
+            "human_framing": human_framing,
+            "domain_override": dom_ov,
+            "source_text": source_text,
+            "candidate_query": matched_gsc_query,
+            "bridge_verdict": bridge_verdict,
+            "note": note,
+        }
+    )
+
+
+@mcp.tool()
+async def run_weave_calibration(force_promote: bool = False) -> dict[str, Any]:
+    """Sync human ratings from W&B Weave, evaluate Active vK vs Candidate vK+1 on Golden + Holdout + Canary sets, and promote if non-regressing."""
+    return await run_calibration_cycle(force_promote=force_promote)
+
+
+@mcp.tool()
+async def rollback_weave_calibration(version_id: int) -> dict[str, Any]:
+    """Instantly roll back live bridge thresholds, domain overrides, and framing few-shot rubric to a previous calibration version (e.g. 0 for factory baseline)."""
+    return activate_calibration_version(version_id)
 
 
 def build_mcp_http_app() -> Any:

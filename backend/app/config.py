@@ -42,6 +42,18 @@ class Settings(BaseSettings):
     google_application_credentials: str = ""
     google_service_account_json: str = ""
 
+    # Optional W&B Weave tracing, human annotations & scorer calibration
+    wandb_api_key: str = ""
+    wandb_entity: str = ""
+    wandb_run_entity: str = ""
+    wandb_project: str = "seo-ai-monitor-lite"
+
+    @property
+    def weave_project_path(self) -> str:
+        ent = (self.wandb_entity or self.wandb_run_entity).strip()
+        proj = self.wandb_project.strip() or "seo-ai-monitor-lite"
+        return f"{ent}/{proj}" if ent else proj
+
     # Cloud & storage detection
     sqlite_path: str = DEFAULT_SQLITE_PATH
     railway_volume_mount_path: str = ""
@@ -128,7 +140,7 @@ def redact_secrets(raw: Any) -> str:
     if not text:
         return ""
     s = get_settings()
-    for secret in (s.serpapi_key, s.openai_api_key, s.app_password):
+    for secret in (s.serpapi_key, s.openai_api_key, s.app_password, s.wandb_api_key):
         val = (secret or "").strip()
         if len(val) >= 4 and val in text:
             text = text.replace(val, "[REDACTED]")

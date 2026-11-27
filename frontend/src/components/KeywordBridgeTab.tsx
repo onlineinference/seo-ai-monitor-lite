@@ -5,16 +5,126 @@ import {
   ChevronDown,
   ChevronRight,
   Compass,
+  ExternalLink,
   FileText,
   Info,
   List,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Wand2,
 } from "lucide-react";
 import { api, ApiStatus } from "../api";
+
+function BridgeMatchRater({
+  sourceText,
+  sourceKind,
+  matchedGscQuery,
+  matchedTopPage,
+  matchMethod,
+  similarity,
+  weaveTraceUrl,
+  humanAnnotation,
+  onChanged,
+}: {
+  sourceText: string;
+  sourceKind: "prompt" | "fanout";
+  matchedGscQuery: string;
+  matchedTopPage?: string;
+  matchMethod?: string;
+  similarity?: number;
+  weaveTraceUrl?: string;
+  humanAnnotation?: any;
+  onChanged: () => void;
+}) {
+  const verdict = humanAnnotation?.bridge_verdict as string | undefined;
+
+  const rateMut = useMutation({
+    mutationFn: (v: "same_intent" | "related_but_broad" | "wrong_intent") =>
+      api.submitWeaveFeedback({
+        target_type: "bridge_match",
+        source_text: sourceText,
+        source_kind: sourceKind,
+        matched_gsc_query: matchedGscQuery,
+        matched_top_page: matchedTopPage || "",
+        match_method: matchMethod || "",
+        similarity: similarity ?? null,
+        bridge_verdict: v,
+      }),
+    onSuccess: () => onChanged(),
+  });
+
+  const undoMut = useMutation({
+    mutationFn: () => api.undoWeaveFeedback(humanAnnotation.id),
+    onSuccess: () => onChanged(),
+  });
+
+  return (
+    <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[10px]">
+      <span className="text-slate-500 mr-0.5">Weave Grade:</span>
+      {(
+        [
+          ["same_intent", "Same Intent", "emerald"],
+          ["related_but_broad", "Broad", "sky"],
+          ["wrong_intent", "Wrong Intent (Hide)", "rose"],
+        ] as const
+      ).map(([val, label, color]) => {
+        const active = verdict === val;
+        const activeCls =
+          color === "emerald"
+            ? "bg-emerald-500/25 border-emerald-500/40 text-emerald-200 font-medium"
+            : color === "sky"
+            ? "bg-sky-500/25 border-sky-500/40 text-sky-200 font-medium"
+            : "bg-rose-500/25 border-rose-500/40 text-rose-200 font-medium";
+        return (
+          <button
+            key={val}
+            type="button"
+            disabled={rateMut.isPending}
+            onClick={(e) => {
+              e.stopPropagation();
+              rateMut.mutate(val);
+            }}
+            className={`px-1.5 py-0.5 rounded border transition-colors ${
+              active
+                ? activeCls
+                : "border-slate-800 bg-slate-950/70 hover:bg-slate-800 text-slate-400"
+            }`}
+          >
+            {label}
+          </button>
+        );
+      })}
+      {humanAnnotation && (
+        <button
+          type="button"
+          disabled={undoMut.isPending}
+          onClick={(e) => {
+            e.stopPropagation();
+            undoMut.mutate();
+          }}
+          title="Undo grade & purge from Weave"
+          className="p-0.5 rounded bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-300"
+        >
+          <RotateCcw className="w-2.5 h-2.5" />
+        </button>
+      )}
+      {weaveTraceUrl && (
+        <a
+          href={weaveTraceUrl}
+          target="_blank"
+          rel="noreferrer"
+          onClick={(e) => e.stopPropagation()}
+          className="inline-flex items-center gap-0.5 text-amber-300 hover:underline ml-1"
+        >
+          Weave <ExternalLink className="w-2.5 h-2.5" />
+        </a>
+      )}
+    </div>
+  );
+}
 
 type ViewMode = "pages" | "queries" | "unmapped";
 type PageSort = "impressions" | "prompts" | "gaps" | "ctr_drop";
@@ -772,6 +882,22 @@ export function KeywordBridgeTab({
                                                               </button>
                                                             </div>
                                                             <SurfaceMiniBadges surfaces={mp.surfaces} />
+                                                            <BridgeMatchRater
+                                                              sourceText={mp.source_text || mp.seed_query || mp.prompt_text}
+                                                              sourceKind="prompt"
+                                                              matchedGscQuery={rq.query}
+                                                              matchedTopPage={pg.canonical_url}
+                                                              matchMethod={mp.match_method}
+                                                              similarity={mp.similarity}
+                                                              weaveTraceUrl={mp.weave_trace_url}
+                                                              humanAnnotation={mp.human_annotation}
+                                                              onChanged={() => {
+                                                                qc.invalidateQueries({ queryKey: ["bridge"] });
+                                                                qc.invalidateQueries({ queryKey: ["prompts"] });
+                                                                qc.invalidateQueries({ queryKey: ["status"] });
+                                                                qc.invalidateQueries({ queryKey: ["weave-state"] });
+                                                              }}
+                                                            />
                                                           </div>
                                                         ))
                                                       )}
@@ -804,6 +930,21 @@ export function KeywordBridgeTab({
                                                                   View Run ↗
                                                                 </button>
                                                               </div>
+                                                              <BridgeMatchRater
+                                                                sourceText={fd.fanout_query}
+                                                                sourceKind="fanout"
+                                                                matchedGscQuery={rq.query}
+                                                                matchedTopPage={pg.canonical_url}
+                                                                matchMethod={fd.match_method}
+                                                                similarity={fd.similarity}
+                                                                weaveTraceUrl={fd.weave_trace_url}
+                                                                humanAnnotation={fd.human_annotation}
+                                                                onChanged={() => {
+                                                                  qc.invalidateQueries({ queryKey: ["bridge"] });
+                                                                  qc.invalidateQueries({ queryKey: ["status"] });
+                                                                  qc.invalidateQueries({ queryKey: ["weave-state"] });
+                                                                }}
+                                                              />
                                                             </div>
                                                           ))}
                                                         </div>
@@ -927,6 +1068,23 @@ export function KeywordBridgeTab({
                                                 View Run <ArrowUpRight className="w-3 h-3" />
                                               </button>
                                             </div>
+                                            {fd.matched_gsc_query && (
+                                              <BridgeMatchRater
+                                                sourceText={fd.fanout_query}
+                                                sourceKind="fanout"
+                                                matchedGscQuery={fd.matched_gsc_query}
+                                                matchedTopPage={pg.canonical_url}
+                                                matchMethod={fd.match_method}
+                                                similarity={fd.similarity}
+                                                weaveTraceUrl={fd.weave_trace_url}
+                                                humanAnnotation={fd.human_annotation}
+                                                onChanged={() => {
+                                                  qc.invalidateQueries({ queryKey: ["bridge"] });
+                                                  qc.invalidateQueries({ queryKey: ["status"] });
+                                                  qc.invalidateQueries({ queryKey: ["weave-state"] });
+                                                }}
+                                              />
+                                            )}
                                           </div>
                                         ))}
                                       </div>
@@ -1108,6 +1266,22 @@ export function KeywordBridgeTab({
                                       </button>
                                     </div>
                                     <SurfaceMiniBadges surfaces={mp.surfaces} />
+                                    <BridgeMatchRater
+                                      sourceText={mp.source_text || mp.seed_query || mp.prompt_text}
+                                      sourceKind="prompt"
+                                      matchedGscQuery={q.query}
+                                      matchedTopPage={q.top_page}
+                                      matchMethod={mp.match_method}
+                                      similarity={mp.similarity}
+                                      weaveTraceUrl={mp.weave_trace_url}
+                                      humanAnnotation={mp.human_annotation}
+                                      onChanged={() => {
+                                        qc.invalidateQueries({ queryKey: ["bridge"] });
+                                        qc.invalidateQueries({ queryKey: ["prompts"] });
+                                        qc.invalidateQueries({ queryKey: ["status"] });
+                                        qc.invalidateQueries({ queryKey: ["weave-state"] });
+                                      }}
+                                    />
                                   </div>
                                 ))
                               )}
@@ -1131,6 +1305,21 @@ export function KeywordBridgeTab({
                                         View Run ↗
                                       </button>
                                     </div>
+                                    <BridgeMatchRater
+                                      sourceText={fd.fanout_query}
+                                      sourceKind="fanout"
+                                      matchedGscQuery={q.query}
+                                      matchedTopPage={q.top_page}
+                                      matchMethod={fd.match_method}
+                                      similarity={fd.similarity}
+                                      weaveTraceUrl={fd.weave_trace_url}
+                                      humanAnnotation={fd.human_annotation}
+                                      onChanged={() => {
+                                        qc.invalidateQueries({ queryKey: ["bridge"] });
+                                        qc.invalidateQueries({ queryKey: ["status"] });
+                                        qc.invalidateQueries({ queryKey: ["weave-state"] });
+                                      }}
+                                    />
                                   </div>
                                 ))
                               )}

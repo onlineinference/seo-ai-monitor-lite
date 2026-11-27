@@ -1,0 +1,1923 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+from typing import Any
+
+import weave
+from openai import AsyncOpenAI
+from weave.flow.annotation_spec import AnnotationSpec
+
+from app.config import get_settings, redact_secrets
+from app.db import (
+    get_active_calibration,
+    get_brand_profile,
+    get_conn,
+    jloads,
+    list_calibration_versions,
+)
+from app.scorer import score_surface_response
+
+logger = logging.getLogger(__name__)
+
+VALID_FRAMINGS = (
+    "recommended_leader",
+    "viable_alternative",
+    "neutral_mention",
+    "negative_caveat",
+    "not_mentioned",
+)
+VALID_BRIDGE_VERDICTS = ("same_intent", "related_but_broad", "wrong_intent")
+VALID_DOMAIN_CATEGORIES = (
+    "owned",
+    "competitor",
+    "ugc_community",
+    "review_directory",
+    "editorial",
+    "local_pack",
+)
+
+_weave_client: Any = None
+_weave_project_key: str = ""
+_published_spec_uris: dict[str, str] = {}
+
+
+def _surface_call_display(call: Any) -> str:
+    inputs = getattr(call, "inputs", {}) or {}
+    surface = str(inputs.get("surface") or "surface")
+    prompt = str(inputs.get("prompt_text") or "")[:58]
+    return f"[{surface}] {prompt}"
+
+
+def _bridge_call_display(call: Any) -> str:
+    inputs = getattr(call, "inputs", {}) or {}
+    src = str(inputs.get("source_text") or "")[:34]
+    gsc = str(inputs.get("candidate_gsc_query") or "")[:30]
+    return f"[bridge] {src} -> {gsc}"
+
+
+def ensure_weave_ready() -> Any:
+    """Initializes W&B Weave and publishes scoped AnnotationSpec schemas once per process."""
+    global _weave_client, _weave_project_key
+    settings = get_settings()
+    api_key = settings.wandb_api_key.strip()
+    if not api_key:
+        return None
+
+    target_project = settings.weave_project_path
+    if _weave_client is not None and _weave_project_key == target_project:
+        return _weave_client
+
+    try:
+        os.environ["WANDB_API_KEY"] = api_key
+        client = weave.init(target_project)
+        _weave_client = client
+        _weave_project_key = target_project
+        _publish_annotation_specs(client)
+        return client
+    except Exception as exc:
+        logger.warning("Weave initialization skipped: %s", redact_secrets(exc))
+        return None
+
+
+def get_weave_urls() -> dict[str, str]:
+    settings = get_settings()
+    if not settings.wandb_api_key.strip():
+        return {"project_url": "", "traces_url": "", "evaluations_url": ""}
+    client = ensure_weave_ready()
+    proj_id = (
+        client._project_id()
+        if client is not None and hasattr(client, "_project_id")
+        else settings.weave_project_path
+    )
+    base = f"https://wandb.ai/{proj_id}/weave"
+    return {
+        "project_url": base,
+        "traces_url": f"{base}/traces",
+        "evaluations_url": f"{base}/evaluations",
+    }
+
+
+def _publish_annotation_specs(client: Any) -> None:
+    """Publishes multi-aspect AnnotationSpecs scoped via op_scope to our 2 judged ops."""
+    global _published_spec_uris
+    try:
+        proj_id = client._project_id()
+    except Exception:
+        proj_id = get_settings().weave_project_path
+
+    surface_scope = [f"weave:///{proj_id}/op/seo_monitor.judge_surface_answer:*"]
+    bridge_scope = [f"weave:///{proj_id}/op/seo_monitor.match_search_bridge:*"]
+
+    specs = [
+        (
+            "mention_rank_ok",
+            AnnotationSpec(
+                name="mention_rank_ok",
+                description="Did the scorer accurately detect brand mention and list rank/order?",
+                field_schema={"type": "boolean"},
+                op_scope=surface_scope,
+            ),
+        ),
+        (
+            "citation_bucket_ok",
+            AnnotationSpec(
+                name="citation_bucket_ok",
+                description="Are cited domains categorized into the right bucket (owned/competitor/UGC/directory/editorial)?",
+                field_schema={"type": "boolean"},
+                op_scope=surface_scope,
+            ),
+        ),
+        (
+            "human_framing",
+            AnnotationSpec(
+                name="human_framing",
+                description="Ground-truth brand framing in this AI answer.",
+                field_schema={"type": "string", "enum": list(VALID_FRAMINGS)},
+                op_scope=surface_scope,
+            ),
+        ),
+        (
+            "scorer_note",
+            AnnotationSpec(
+                name="scorer_note",
+                description="Why the scorer was wrong or what rule/few-shot should change.",
+                field_schema={"type": "string", "maxLength": 280},
+                op_scope=surface_scope,
+            ),
+        ),
+        (
+            "bridge_verdict",
+            AnnotationSpec(
+                name="bridge_verdict",
+                description="Does this prompt or AI fan-out sub-query belong to this GSC keyword & page?",
+                field_schema={"type": "string", "enum": list(VALID_BRIDGE_VERDICTS)},
+                op_scope=bridge_scope,
+            ),
+        ),
+        (
+            "bridge_note",
+            AnnotationSpec(
+                name="bridge_note",
+                description="Optional note on why this bridge match is valid or wrong.",
+                field_schema={"type": "string", "maxLength": 280},
+                op_scope=bridge_scope,
+            ),
+        ),
+    ]
+
+    for obj_id, spec in specs:
+        try:
+            ref = weave.publish(spec, name=obj_id)
+            uri_fn = getattr(ref, "uri", None)
+            _published_spec_uris[spec.name] = uri_fn() if callable(uri_fn) else str(ref)
+        except Exception as exc:
+            logger.debug("AnnotationSpec publish skipped for %s: %s", obj_id, exc)
+
+
+def _heuristic_brand_framing(
+    raw_markdown: str,
+    scored: dict[str, Any],
+    few_shots: list[dict[str, Any]] | None = None,
+) -> tuple[str, str]:
+    """Deterministic fallback framing classifier (also honors exact prompt few-shot corrections offline)."""
+    if not scored.get("brand_mentioned"):
+        return "not_mentioned", "Brand not mentioned in surface response."
+
+    lower_md = raw_markdown.lower()
+    for fs in few_shots or []:
+        excerpt = str(fs.get("answer_excerpt") or "").strip().lower()[:80]
+        target_label = str(fs.get("human_framing") or "")
+        if excerpt and excerpt in lower_md and target_label in VALID_FRAMINGS:
+            return target_label, f"Calibrated from human few-shot example ({fs.get('note') or 'exact pattern'})."
+
+    caveat_terms = ("drawback", "expensive", "complaint", "strict", "downside", "limited", "warning", "avoid")
+    leader_terms = ("top choice", "premier", "best overall", "gold standard", "most reputable", "leading", "standout")
+
+    if any(t in lower_md for t in caveat_terms) and not scored.get("brand_cited"):
+        return "negative_caveat", "Response highlights caveats or limitations without citing owned domain."
+    if scored.get("explicit_list_rank") == 1 or any(t in lower_md for t in leader_terms):
+        return "recommended_leader", "Brand is positioned #1 or praised with strong leadership cues."
+    if (scored.get("competitor_mention_count") or 0) >= 1:
+        return "viable_alternative", "Brand is recommended alongside peer competitors."
+    return "neutral_mention", "Brand is referenced factually without strong comparative endorsement."
+
+
+async def classify_brand_framing(
+    *,
+    prompt_text: str,
+    raw_markdown: str,
+    scored: dict[str, Any],
+    brand: dict[str, Any],
+    few_shots: list[dict[str, Any]] | None = None,
+) -> tuple[str, str]:
+    """LLM-as-a-Judge framing classifier calibrated dynamically with human disagreement few-shots."""
+    if not scored.get("brand_mentioned") or not raw_markdown.strip():
+        return "not_mentioned", "Brand was not mentioned in the surface response."
+
+    settings = get_settings()
+    if not settings.openai_api_key.strip():
+        return _heuristic_brand_framing(raw_markdown, scored, few_shots)
+
+    few_shot_block = ""
+    if few_shots:
+        lines = [
+            "\nHUMAN CALIBRATION CORRECTIONS FOR THIS BRAND (follow these precedents closely):"
+        ]
+        for idx, fs in enumerate(few_shots[:6], start=1):
+            lines.append(
+                f"{idx}. Prompt: \"{fs.get('prompt_text', '')[:120]}\"\n"
+                f"   Answer snippet: \"{fs.get('answer_excerpt', '')[:220]}\"\n"
+                f"   Previous wrong label: {fs.get('wrong_framing')} -> Correct human label: {fs.get('human_framing')}\n"
+                f"   Human grader note: {fs.get('note') or 'Match human label criteria.'}"
+            )
+        few_shot_block = "\n".join(lines) + "\n"
+
+    sys_prompt = (
+        "You are an objective SEO & AI Search brand framing evaluator.\n"
+        "Classify how the target brand is framed in the AI answer into strictly one of:\n"
+        "- recommended_leader: Explicitly praised as the #1 pick, premier specialist, or clear leader.\n"
+        "- viable_alternative: Recommended positively as one of several good options for the user's need.\n"
+        "- neutral_mention: Listed briefly, directory-style, or factually without endorsement.\n"
+        "- negative_caveat: Framed primarily around limitations, complaints, high fees, or restrictions.\n"
+        + few_shot_block
+        + 'Return strict JSON: {"framing": "viable_alternative", "rationale": "One concise sentence."}'
+    )
+
+    brand_name = brand.get("name", "Brand")
+    aliases = ", ".join(brand.get("aliases") or [])
+    user_msg = (
+        f"Target Brand: {brand_name} (domain: {brand.get('domain', '')}, aliases: {aliases})\n"
+        f"Deterministic signals: rank_display={scored.get('rank_display')}, "
+        f"brand_cited={scored.get('brand_cited')}, competitors={scored.get('competitor_mention_count')}\n"
+        f"User Prompt: {prompt_text}\n\n"
+        f"AI Answer:\n{raw_markdown[:3600]}"
+    )
+
+    try:
+        client = AsyncOpenAI(api_key=settings.openai_api_key)
+        resp = await client.chat.completions.create(
+            model="gpt-5.4-mini",
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_msg},
+            ],
+            max_completion_tokens=160,
+        )
+        parsed = json.loads(resp.choices[0].message.content or "{}")
+        label = str(parsed.get("framing") or "neutral_mention").strip()
+        if label not in VALID_FRAMINGS or label == "not_mentioned":
+            label = "neutral_mention"
+        rationale = str(parsed.get("rationale") or "").strip()[:260]
+        return label, rationale
+    except Exception as exc:
+        logger.debug("LLM framing judge fallback used: %s", redact_secrets(exc))
+        return _heuristic_brand_framing(raw_markdown, scored, few_shots)
+
+
+# ============================================================================
+# COARSE JUDGED OP #1: Surface Answer Scoring + Calibrated Brand Framing
+# ============================================================================
+@weave.op(
+    name="seo_monitor.judge_surface_answer",
+    call_display_name=_surface_call_display,
+)
+async def judge_surface_answer(
+    *,
+    prompt_text: str,
+    surface: str,
+    raw_markdown: str,
+    citations: list[dict[str, Any]],
+    organic_top10: list[dict[str, Any]],
+    brand: dict[str, Any],
+    calibration_version: int = 0,
+    domain_overrides: dict[str, str] | None = None,
+    framing_few_shots: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    scored = score_surface_response(
+        raw_markdown=raw_markdown,
+        citations=citations,
+        organic_top10=organic_top10,
+        brand=brand,
+        domain_overrides=domain_overrides or {},
+    )
+    framing, rationale = await classify_brand_framing(
+        prompt_text=prompt_text,
+        raw_markdown=raw_markdown,
+        scored=scored,
+        brand=brand,
+        few_shots=framing_few_shots or [],
+    )
+    scored["framing"] = framing
+    scored["framing_rationale"] = rationale
+    scored["calibration_version"] = calibration_version
+    return scored
+
+
+async def execute_surface_judgment(
+    *,
+    prompt_text: str,
+    surface: str,
+    raw_markdown: str,
+    citations: list[dict[str, Any]],
+    organic_top10: list[dict[str, Any]],
+    brand: dict[str, Any],
+    cal: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Runs judge_surface_answer and attaches weave_call_id + weave_trace_url when Weave is enabled."""
+    active_cal = cal or get_active_calibration()
+    client = ensure_weave_ready()
+    kwargs = {
+        "prompt_text": prompt_text,
+        "surface": surface,
+        "raw_markdown": raw_markdown,
+        "citations": citations,
+        "organic_top10": organic_top10,
+        "brand": brand,
+        "calibration_version": int(active_cal["version_id"]),
+        "domain_overrides": active_cal.get("domain_overrides") or {},
+        "framing_few_shots": active_cal.get("framing_few_shots") or [],
+    }
+
+    weave_call_id = ""
+    weave_trace_url = ""
+    if client is not None and hasattr(judge_surface_answer, "call"):
+        try:
+            scored, call = await judge_surface_answer.call(**kwargs)
+            weave_call_id = str(getattr(call, "id", "") or "")
+            weave_trace_url = str(getattr(call, "ui_url", "") or "")
+            if not weave_trace_url and weave_call_id:
+                proj = client._project_id() if hasattr(client, "_project_id") else get_settings().weave_project_path
+                weave_trace_url = f"https://wandb.ai/{proj}/r/call/{weave_call_id}"
+        except Exception as exc:
+            logger.warning("Weave trace call fallback: %s", redact_secrets(exc))
+            scored = await judge_surface_answer(**kwargs)
+    else:
+        scored = await judge_surface_answer(**kwargs)
+
+    return {
+        **scored,
+        "weave_call_id": weave_call_id,
+        "weave_trace_url": weave_trace_url,
+    }
+
+
+# ============================================================================
+# COARSE JUDGED OP #2: Search Console Bridge Match Decision
+# ============================================================================
+def evaluate_bridge_pair_with_thresholds(
+    *,
+    token_similarity: float,
+    embedding_cosine: float | None,
+    is_exact: bool,
+    min_embedding_score: float,
+    min_token_score: float,
+    embedding_veto_floor: float,
+) -> dict[str, Any]:
+    if is_exact:
+        return {"accepted": True, "match_method": "exact", "score": 1.0}
+
+    best_score = 0.0
+    best_method = "none"
+
+    if token_similarity >= min_token_score:
+        vetoed = embedding_cosine is not None and embedding_cosine < embedding_veto_floor
+        if not vetoed:
+            best_score = round(token_similarity, 4)
+            best_method = "token"
+
+    if embedding_cosine is not None and embedding_cosine >= min_embedding_score and embedding_cosine > best_score:
+        best_score = round(embedding_cosine, 4)
+        best_method = "embedding"
+
+    return {
+        "accepted": best_score > 0.0,
+        "match_method": best_method,
+        "score": round(best_score, 3),
+    }
+
+
+@weave.op(
+    name="seo_monitor.match_search_bridge",
+    call_display_name=_bridge_call_display,
+)
+def match_search_bridge(
+    *,
+    source_text: str,
+    source_kind: str,
+    candidate_gsc_query: str,
+    top_page: str,
+    token_similarity: float,
+    embedding_cosine: float | None,
+    calibration_version: int = 0,
+    min_embedding_score: float = 0.78,
+    min_token_score: float = 0.48,
+    embedding_veto_floor: float = 0.70,
+) -> dict[str, Any]:
+    res = evaluate_bridge_pair_with_thresholds(
+        token_similarity=token_similarity,
+        embedding_cosine=embedding_cosine,
+        is_exact=source_text.strip().lower() == candidate_gsc_query.strip().lower(),
+        min_embedding_score=min_embedding_score,
+        min_token_score=min_token_score,
+        embedding_veto_floor=embedding_veto_floor,
+    )
+    return {
+        **res,
+        "candidate_gsc_query": candidate_gsc_query,
+        "top_page": top_page,
+        "token_similarity": round(token_similarity, 4),
+        "embedding_cosine": round(embedding_cosine, 4) if embedding_cosine is not None else None,
+        "calibration_version": calibration_version,
+    }
+
+
+def make_bridge_target_key(source_text: str, candidate_query: str) -> str:
+    return f"bridge:{source_text.strip().lower()}::{candidate_query.strip().lower()}"
+
+
+def ensure_bridge_trace_logged(
+    *,
+    source_text: str,
+    source_kind: str,
+    candidate_gsc_query: str,
+    top_page: str,
+    match_method: str,
+    similarity: float,
+    token_similarity: float,
+    embedding_cosine: float | None,
+    cal: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Logs a unique non-exact bridge match to Weave once per calibration version and caches its call ID."""
+    src_norm = source_text.strip().lower()
+    q_norm = candidate_gsc_query.strip().lower()
+    if not src_norm or not q_norm or src_norm == q_norm:
+        return "", ""
+
+    active_cal = cal or get_active_calibration()
+    ver = int(active_cal["version_id"])
+
+    with get_conn() as conn:
+        cached = conn.execute(
+            """
+            SELECT weave_call_id, weave_trace_url
+            FROM bridge_match_traces
+            WHERE source_norm = ? AND normalized_query = ? AND scorer_version = ?
+            """,
+            (src_norm, q_norm, ver),
+        ).fetchone()
+    if cached and cached["weave_call_id"]:
+        return str(cached["weave_call_id"]), str(cached["weave_trace_url"])
+
+    client = ensure_weave_ready()
+    weave_call_id = ""
+    weave_trace_url = ""
+    if client is not None and hasattr(match_search_bridge, "call"):
+        try:
+            _, call = match_search_bridge.call(
+                source_text=source_text,
+                source_kind=source_kind,
+                candidate_gsc_query=candidate_gsc_query,
+                top_page=top_page,
+                token_similarity=token_similarity,
+                embedding_cosine=embedding_cosine,
+                calibration_version=ver,
+                min_embedding_score=float(active_cal["min_embedding_score"]),
+                min_token_score=float(active_cal["min_token_score"]),
+                embedding_veto_floor=float(active_cal["embedding_veto_floor"]),
+            )
+            weave_call_id = str(getattr(call, "id", "") or "")
+            weave_trace_url = str(getattr(call, "ui_url", "") or "")
+            if not weave_trace_url and weave_call_id:
+                proj = client._project_id() if hasattr(client, "_project_id") else get_settings().weave_project_path
+                weave_trace_url = f"https://wandb.ai/{proj}/r/call/{weave_call_id}"
+        except Exception as exc:
+            logger.debug("Bridge Weave trace skipped: %s", redact_secrets(exc))
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO bridge_match_traces (
+                source_norm, normalized_query, scorer_version, source_text, source_kind,
+                matched_query, top_page, match_method, similarity, embedding_cosine,
+                weave_call_id, weave_trace_url
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_norm, normalized_query, scorer_version) DO UPDATE SET
+                weave_call_id = CASE WHEN excluded.weave_call_id != '' THEN excluded.weave_call_id ELSE bridge_match_traces.weave_call_id END,
+                weave_trace_url = CASE WHEN excluded.weave_trace_url != '' THEN excluded.weave_trace_url ELSE bridge_match_traces.weave_trace_url END
+            """,
+            (
+                src_norm,
+                q_norm,
+                ver,
+                source_text,
+                source_kind,
+                candidate_gsc_query,
+                top_page,
+                match_method,
+                similarity,
+                embedding_cosine,
+                weave_call_id,
+                weave_trace_url,
+            ),
+        )
+    return weave_call_id, weave_trace_url
+
+
+# ============================================================================
+# BI-DIRECTIONAL HUMAN FEEDBACK + UNDO / PURGE
+# ============================================================================
+def _push_feedback_to_weave_call(
+    weave_call_id: str,
+    prior_feedback_ids: list[str],
+    fields: list[tuple[str, Any]],
+) -> list[str]:
+    client = ensure_weave_ready()
+    if client is None or not weave_call_id:
+        return []
+
+    new_ids: list[str] = []
+    try:
+        call = client.get_call(weave_call_id)
+        for old_fid in prior_feedback_ids:
+            if old_fid:
+                try:
+                    call.feedback.purge(old_fid)
+                except Exception:
+                    pass
+
+        for spec_name, val in fields:
+            if val is None or val == "":
+                continue
+            spec_uri = _published_spec_uris.get(spec_name)
+            kwargs: dict[str, Any] = {
+                "feedback_type": f"wandb.annotation.{spec_name}",
+                "payload": {"value": val},
+            }
+            if spec_uri:
+                kwargs["annotation_ref"] = spec_uri
+            fb_res = call.feedback.add(**kwargs)
+            fid = str(getattr(fb_res, "id", "") or (fb_res if isinstance(fb_res, str) else ""))
+            if fid:
+                new_ids.append(fid)
+    except Exception as exc:
+        logger.warning("Weave call.feedback.add failed: %s", redact_secrets(exc))
+    return new_ids
+
+
+def _refresh_stored_citation_categories(domain_overrides: dict[str, str]) -> None:
+    """Re-categorizes stored citations across prompt_runs immediately when domain_overrides change."""
+    brand = get_brand_profile()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, raw_markdown, citations_json, organic_top10_json FROM prompt_runs"
+        ).fetchall()
+        for r in rows:
+            cits = jloads(r["citations_json"], [])
+            if not cits:
+                continue
+            scored = score_surface_response(
+                raw_markdown=str(r["raw_markdown"] or ""),
+                citations=cits,
+                organic_top10=jloads(r["organic_top10_json"], []),
+                brand=brand,
+                domain_overrides=domain_overrides,
+            )
+            conn.execute(
+                "UPDATE prompt_runs SET brand_cited = ?, citations_json = ? WHERE id = ?",
+                (1 if scored["brand_cited"] else 0, json.dumps(scored["citations"]), int(r["id"])),
+            )
+
+
+async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
+    """Saves human rating to SQLite + pushes structured AnnotationSpec feedback to W&B Weave."""
+    target_type = str(payload.get("target_type") or "surface_run")
+    note = str(payload.get("note") or "").strip()[:280]
+    cal = get_active_calibration()
+
+    if target_type == "surface_run":
+        run_id = int(payload.get("prompt_run_id") or 0)
+        if run_id <= 0:
+            raise ValueError("prompt_run_id is required for surface_run feedback")
+
+        with get_conn() as conn:
+            rrow = conn.execute(
+                """
+                SELECT pr.*, p.prompt_text
+                FROM prompt_runs pr
+                JOIN prompts p ON p.id = pr.prompt_id
+                WHERE pr.id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+            existing = conn.execute(
+                "SELECT * FROM human_annotations WHERE target_key = ?",
+                (f"run:{run_id}",),
+            ).fetchone()
+
+        if not rrow:
+            raise ValueError(f"Prompt run {run_id} not found")
+
+        weave_call_id = str(rrow["weave_call_id"] or "")
+        weave_trace_url = str(rrow["weave_trace_url"] or "")
+
+        # If this historical run wasn't traced in Weave yet, trace it on-demand so feedback binds to a real Call
+        if not weave_call_id and ensure_weave_ready() is not None:
+            brand = get_brand_profile()
+            judged = await execute_surface_judgment(
+                prompt_text=str(rrow["prompt_text"]),
+                surface=str(rrow["surface"]),
+                raw_markdown=str(rrow["raw_markdown"]),
+                citations=jloads(rrow["citations_json"], []),
+                organic_top10=jloads(rrow["organic_top10_json"], []),
+                brand=brand,
+                cal=cal,
+            )
+            weave_call_id = judged["weave_call_id"]
+            weave_trace_url = judged["weave_trace_url"]
+            with get_conn() as conn:
+                conn.execute(
+                    """
+                    UPDATE prompt_runs
+                    SET framing = ?, framing_rationale = ?, weave_call_id = ?, weave_trace_url = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        judged["framing"],
+                        judged["framing_rationale"],
+                        weave_call_id,
+                        weave_trace_url,
+                        run_id,
+                    ),
+                )
+
+        m_ok = payload.get("mention_rank_ok")
+        c_ok = payload.get("citation_bucket_ok")
+        h_framing = payload.get("human_framing")
+        if h_framing and h_framing not in VALID_FRAMINGS:
+            raise ValueError(f"Invalid human_framing: {h_framing}")
+
+        dom_override = payload.get("domain_override") or {}
+        clean_dom_ov: dict[str, str] = {}
+        if isinstance(dom_override, dict):
+            for d_k, d_cat in dom_override.items():
+                dk = str(d_k or "").strip().lower().removeprefix("www.")
+                if dk and str(d_cat) in VALID_DOMAIN_CATEGORIES:
+                    clean_dom_ov[dk] = str(d_cat)
+
+        prior_fids = jloads(existing["weave_feedback_ids_json"], []) if existing else []
+        new_fids = _push_feedback_to_weave_call(
+            weave_call_id,
+            prior_fids,
+            [
+                ("mention_rank_ok", bool(m_ok) if m_ok is not None else None),
+                ("citation_bucket_ok", bool(c_ok) if c_ok is not None else None),
+                ("human_framing", h_framing),
+                ("scorer_note", note),
+            ],
+        )
+
+        with get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO human_annotations (
+                    target_type, target_key, prompt_run_id, source_text, weave_call_id,
+                    weave_feedback_ids_json, mention_rank_ok, citation_bucket_ok,
+                    human_framing, domain_override_json, note, source, updated_at
+                )
+                VALUES ('surface_run', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'app', datetime('now'))
+                ON CONFLICT(target_key) DO UPDATE SET
+                    weave_call_id = CASE WHEN excluded.weave_call_id != '' THEN excluded.weave_call_id ELSE human_annotations.weave_call_id END,
+                    weave_feedback_ids_json = excluded.weave_feedback_ids_json,
+                    mention_rank_ok = excluded.mention_rank_ok,
+                    citation_bucket_ok = excluded.citation_bucket_ok,
+                    human_framing = excluded.human_framing,
+                    domain_override_json = excluded.domain_override_json,
+                    note = excluded.note,
+                    source = 'app',
+                    updated_at = datetime('now')
+                """,
+                (
+                    f"run:{run_id}",
+                    run_id,
+                    str(rrow["prompt_text"]),
+                    weave_call_id,
+                    json.dumps(new_fids),
+                    (1 if m_ok else 0) if m_ok is not None else None,
+                    (1 if c_ok else 0) if c_ok is not None else None,
+                    h_framing,
+                    json.dumps(clean_dom_ov),
+                    note,
+                ),
+            )
+            if clean_dom_ov:
+                merged_ov = {**(cal.get("domain_overrides") or {}), **clean_dom_ov}
+                conn.execute(
+                    "UPDATE calibration_versions SET domain_overrides_json = ? WHERE version_id = ?",
+                    (json.dumps(merged_ov), int(cal["version_id"])),
+                )
+
+        if clean_dom_ov:
+            _refresh_stored_citation_categories({**(cal.get("domain_overrides") or {}), **clean_dom_ov})
+
+        return get_annotation_by_key(f"run:{run_id}") or {}
+
+    if target_type == "bridge_match":
+        source_text = str(payload.get("source_text") or "").strip()
+        candidate_query = str(payload.get("candidate_query") or "").strip()
+        verdict = str(payload.get("bridge_verdict") or "").strip()
+        if not source_text or not candidate_query:
+            raise ValueError("source_text and candidate_query are required for bridge_match feedback")
+        if verdict not in VALID_BRIDGE_VERDICTS:
+            raise ValueError(f"bridge_verdict must be one of {VALID_BRIDGE_VERDICTS}")
+
+        tkey = make_bridge_target_key(source_text, candidate_query)
+        with get_conn() as conn:
+            existing = conn.execute(
+                "SELECT * FROM human_annotations WHERE target_key = ?",
+                (tkey,),
+            ).fetchone()
+
+        from app.bridge import _token_similarity, compute_pair_embedding_cosine
+
+        tok_sim = _token_similarity(source_text, candidate_query)
+        emb_cos = compute_pair_embedding_cosine(source_text, candidate_query)
+        weave_call_id, _ = ensure_bridge_trace_logged(
+            source_text=source_text,
+            source_kind=str(payload.get("source_kind") or "fanout"),
+            candidate_gsc_query=candidate_query,
+            top_page=str(payload.get("top_page") or ""),
+            match_method=str(payload.get("match_method") or "token"),
+            similarity=float(payload.get("similarity") or tok_sim),
+            token_similarity=tok_sim,
+            embedding_cosine=emb_cos,
+            cal=cal,
+        )
+
+        prior_fids = jloads(existing["weave_feedback_ids_json"], []) if existing else []
+        new_fids = _push_feedback_to_weave_call(
+            weave_call_id,
+            prior_fids,
+            [
+                ("bridge_verdict", verdict),
+                ("bridge_note", note),
+            ],
+        )
+
+        with get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO human_annotations (
+                    target_type, target_key, source_text, candidate_query,
+                    weave_call_id, weave_feedback_ids_json, bridge_verdict,
+                    note, source, updated_at
+                )
+                VALUES ('bridge_match', ?, ?, ?, ?, ?, ?, ?, 'app', datetime('now'))
+                ON CONFLICT(target_key) DO UPDATE SET
+                    weave_call_id = CASE WHEN excluded.weave_call_id != '' THEN excluded.weave_call_id ELSE human_annotations.weave_call_id END,
+                    weave_feedback_ids_json = excluded.weave_feedback_ids_json,
+                    bridge_verdict = excluded.bridge_verdict,
+                    note = excluded.note,
+                    source = 'app',
+                    updated_at = datetime('now')
+                """,
+                (
+                    tkey,
+                    source_text,
+                    candidate_query,
+                    weave_call_id,
+                    json.dumps(new_fids),
+                    verdict,
+                    note,
+                ),
+            )
+        return get_annotation_by_key(tkey) or {}
+
+    raise ValueError(f"Unsupported target_type: {target_type}")
+
+
+def undo_human_feedback(annotation_id: int) -> dict[str, Any]:
+    """Deletes a human grade locally AND purges its feedback UUIDs from W&B Weave."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM human_annotations WHERE id = ?",
+            (annotation_id,),
+        ).fetchone()
+    if not row:
+        raise ValueError(f"Annotation {annotation_id} not found")
+
+    weave_call_id = str(row["weave_call_id"] or "")
+    fids = jloads(row["weave_feedback_ids_json"], [])
+    dom_ov = jloads(row["domain_override_json"], {})
+
+    purged_in_weave = 0
+    client = ensure_weave_ready()
+    if client is not None and weave_call_id and fids:
+        try:
+            call = client.get_call(weave_call_id)
+            for fid in fids:
+                if fid:
+                    try:
+                        call.feedback.purge(str(fid))
+                        purged_in_weave += 1
+                    except Exception:
+                        pass
+        except Exception as exc:
+            logger.debug("Weave feedback purge skipped: %s", redact_secrets(exc))
+
+    cal = get_active_calibration()
+    updated_overrides: dict[str, str] | None = None
+    with get_conn() as conn:
+        conn.execute("DELETE FROM human_annotations WHERE id = ?", (annotation_id,))
+        if dom_ov:
+            cur_ov = dict(cal.get("domain_overrides") or {})
+            for k in dom_ov:
+                cur_ov.pop(k, None)
+            updated_overrides = cur_ov
+            conn.execute(
+                "UPDATE calibration_versions SET domain_overrides_json = ? WHERE version_id = ?",
+                (json.dumps(cur_ov), int(cal["version_id"])),
+            )
+
+    if updated_overrides is not None:
+        _refresh_stored_citation_categories(updated_overrides)
+
+    return {
+        "deleted_id": annotation_id,
+        "target_key": str(row["target_key"]),
+        "purged_in_weave": purged_in_weave,
+    }
+
+
+def get_annotation_by_key(target_key: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM human_annotations WHERE target_key = ?",
+            (target_key,),
+        ).fetchone()
+    if not row:
+        return None
+    return _serialize_annotation(row)
+
+
+def _serialize_annotation(row: Any) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "target_type": str(row["target_type"]),
+        "target_key": str(row["target_key"]),
+        "prompt_run_id": row["prompt_run_id"],
+        "source_text": str(row["source_text"] or ""),
+        "candidate_query": str(row["candidate_query"] or ""),
+        "weave_call_id": str(row["weave_call_id"] or ""),
+        "mention_rank_ok": bool(row["mention_rank_ok"]) if row["mention_rank_ok"] is not None else None,
+        "citation_bucket_ok": bool(row["citation_bucket_ok"]) if row["citation_bucket_ok"] is not None else None,
+        "human_framing": row["human_framing"],
+        "bridge_verdict": row["bridge_verdict"],
+        "domain_override": jloads(row["domain_override_json"], {}),
+        "note": str(row["note"] or ""),
+        "source": str(row["source"] or "app"),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def list_human_annotations(limit: int = 100) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM human_annotations ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_serialize_annotation(r) for r in rows]
+
+
+def load_annotations_lookup() -> tuple[dict[int, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Fast lookup of (surface_annotations_by_run_id, bridge_annotations_by_target_key)."""
+    surface_by_run: dict[int, dict[str, Any]] = {}
+    bridge_by_key: dict[str, dict[str, Any]] = {}
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM human_annotations").fetchall()
+    for r in rows:
+        item = _serialize_annotation(r)
+        if item["target_type"] == "surface_run" and item["prompt_run_id"]:
+            surface_by_run[int(item["prompt_run_id"])] = item
+        elif item["target_type"] == "bridge_match":
+            bridge_by_key[item["target_key"]] = item
+    return surface_by_run, bridge_by_key
+
+
+def sync_annotations_from_weave() -> dict[str, int]:
+    """Pulls human annotations entered directly in the W&B Weave UI back into SQLite."""
+    client = ensure_weave_ready()
+    if client is None:
+        return {"synced_surface": 0, "synced_bridge": 0}
+
+    try:
+        proj_id = client._project_id()
+        calls_iter = client.get_calls(
+            filter={
+                "op_names": [
+                    f"weave:///{proj_id}/op/seo_monitor.judge_surface_answer:*",
+                    f"weave:///{proj_id}/op/seo_monitor.match_search_bridge:*",
+                ]
+            },
+            include_feedback=True,
+            limit=400,
+        )
+    except Exception as exc:
+        logger.warning("Weave get_calls feedback sync skipped: %s", redact_secrets(exc))
+        return {"synced_surface": 0, "synced_bridge": 0}
+
+    with get_conn() as conn:
+        run_by_call = {
+            str(r["weave_call_id"]): (int(r["id"]), str(r["prompt_text"]))
+            for r in conn.execute(
+                """
+                SELECT pr.id, pr.weave_call_id, p.prompt_text
+                FROM prompt_runs pr
+                JOIN prompts p ON p.id = pr.prompt_id
+                WHERE pr.weave_call_id != ''
+                """
+            ).fetchall()
+        }
+        bridge_by_call = {
+            str(r["weave_call_id"]): (str(r["source_text"]), str(r["matched_query"]))
+            for r in conn.execute(
+                "SELECT weave_call_id, source_text, matched_query FROM bridge_match_traces WHERE weave_call_id != ''"
+            ).fetchall()
+        }
+
+    synced_surface = 0
+    synced_bridge = 0
+
+    for call in calls_iter:
+        cid = str(getattr(call, "id", "") or "")
+        if not cid:
+            continue
+        summary = getattr(call, "summary", None) or {}
+        fb_list = ((summary.get("weave") or {}).get("feedback")) or []
+        if not fb_list:
+            continue
+
+        parsed_vals: dict[str, Any] = {}
+        fids: list[str] = []
+        for fb in fb_list:
+            if not isinstance(fb, dict):
+                continue
+            ftype = str(fb.get("feedback_type") or "")
+            if not ftype.startswith("wandb.annotation."):
+                continue
+            field_name = ftype.removeprefix("wandb.annotation.")
+            val = (fb.get("payload") or {}).get("value")
+            if val is not None and val != "":
+                parsed_vals[field_name] = val
+                if fb.get("id"):
+                    fids.append(str(fb["id"]))
+
+        if not parsed_vals:
+            continue
+
+        if cid in run_by_call:
+            run_id, ptxt = run_by_call[cid]
+            m_ok = parsed_vals.get("mention_rank_ok")
+            c_ok = parsed_vals.get("citation_bucket_ok")
+            h_framing = parsed_vals.get("human_framing")
+            note = str(parsed_vals.get("scorer_note") or "")
+            with get_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO human_annotations (
+                        target_type, target_key, prompt_run_id, source_text, weave_call_id,
+                        weave_feedback_ids_json, mention_rank_ok, citation_bucket_ok,
+                        human_framing, note, source, updated_at
+                    )
+                    VALUES ('surface_run', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'weave_ui', datetime('now'))
+                    ON CONFLICT(target_key) DO UPDATE SET
+                        weave_feedback_ids_json = excluded.weave_feedback_ids_json,
+                        mention_rank_ok = COALESCE(excluded.mention_rank_ok, human_annotations.mention_rank_ok),
+                        citation_bucket_ok = COALESCE(excluded.citation_bucket_ok, human_annotations.citation_bucket_ok),
+                        human_framing = COALESCE(excluded.human_framing, human_annotations.human_framing),
+                        note = CASE WHEN excluded.note != '' THEN excluded.note ELSE human_annotations.note END,
+                        updated_at = datetime('now')
+                    """,
+                    (
+                        f"run:{run_id}",
+                        run_id,
+                        ptxt,
+                        cid,
+                        json.dumps(fids),
+                        (1 if m_ok else 0) if isinstance(m_ok, bool) else None,
+                        (1 if c_ok else 0) if isinstance(c_ok, bool) else None,
+                        h_framing if h_framing in VALID_FRAMINGS else None,
+                        note,
+                    ),
+                )
+            synced_surface += 1
+        elif cid in bridge_by_call:
+            src_txt, mq = bridge_by_call[cid]
+            verdict = parsed_vals.get("bridge_verdict")
+            if verdict not in VALID_BRIDGE_VERDICTS:
+                continue
+            note = str(parsed_vals.get("bridge_note") or "")
+            tkey = make_bridge_target_key(src_txt, mq)
+            with get_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO human_annotations (
+                        target_type, target_key, source_text, candidate_query,
+                        weave_call_id, weave_feedback_ids_json, bridge_verdict,
+                        note, source, updated_at
+                    )
+                    VALUES ('bridge_match', ?, ?, ?, ?, ?, ?, ?, 'weave_ui', datetime('now'))
+                    ON CONFLICT(target_key) DO UPDATE SET
+                        weave_feedback_ids_json = excluded.weave_feedback_ids_json,
+                        bridge_verdict = excluded.bridge_verdict,
+                        note = CASE WHEN excluded.note != '' THEN excluded.note ELSE human_annotations.note END,
+                        updated_at = datetime('now')
+                    """,
+                    (tkey, src_txt, mq, cid, json.dumps(fids), verdict, note),
+                )
+            synced_bridge += 1
+
+    return {"synced_surface": synced_surface, "synced_bridge": synced_bridge}
+
+
+# ============================================================================
+# CANARY COMPARISON SET + META-EVALUATION CALIBRATION + ROLLBACK
+# ============================================================================
+def ensure_canary_prompt_ids(size: int = 12) -> list[int]:
+    """Pins a balanced 12-prompt Canary slice across Cited, Mention-Only, Omitted, and Fan-Out prompts."""
+    cal = get_active_calibration()
+    existing_ids = [int(x) for x in (cal.get("canary_prompt_ids") or []) if int(x) > 0]
+    with get_conn() as conn:
+        valid_ids = {int(r["id"]) for r in conn.execute("SELECT id FROM prompts").fetchall()}
+        kept = [pid for pid in existing_ids if pid in valid_ids]
+        if len(kept) >= min(size, len(valid_ids)) and kept:
+            return kept[:size]
+
+        rows = conn.execute(
+            """
+            SELECT
+                p.id,
+                MAX(COALESCE(pr.brand_cited, 0)) AS any_cited,
+                MAX(COALESCE(pr.brand_mentioned, 0)) AS any_mentioned,
+                MAX(CASE WHEN pr.fanout_queries_json != '[]' THEN 1 ELSE 0 END) AS has_fanout
+            FROM prompts p
+            LEFT JOIN prompt_runs pr ON pr.prompt_id = p.id
+            GROUP BY p.id
+            ORDER BY p.id ASC
+            """
+        ).fetchall()
+
+    cited_b = [int(r["id"]) for r in rows if r["any_cited"]]
+    mention_only_b = [int(r["id"]) for r in rows if r["any_mentioned"] and not r["any_cited"]]
+    fanout_omitted_b = [int(r["id"]) for r in rows if not r["any_mentioned"] and r["has_fanout"]]
+    other_b = [int(r["id"]) for r in rows if not r["any_mentioned"] and not r["has_fanout"]]
+
+    picked: list[int] = []
+    per_bucket = max(1, size // 4)
+    for bucket in (cited_b, mention_only_b, fanout_omitted_b, other_b):
+        for pid in bucket[:per_bucket]:
+            if pid not in picked:
+                picked.append(pid)
+    for r in rows:
+        pid = int(r["id"])
+        if len(picked) >= size:
+            break
+        if pid not in picked:
+            picked.append(pid)
+
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE calibration_versions SET canary_prompt_ids_json = ? WHERE version_id = ?",
+            (json.dumps(picked), int(cal["version_id"])),
+        )
+    return picked
+
+
+class SurfaceScorerCandidateModel(weave.Model):
+    """Wraps a candidate Surface Judge configuration as a weave.Model for Weave Evaluations."""
+
+    version_label: str
+    calibration_version: int = 0
+    domain_overrides: dict[str, str] = {}
+    framing_few_shots: list[dict[str, Any]] = []
+
+    @weave.op()
+    async def predict(
+        self,
+        prompt_text: str,
+        surface: str,
+        raw_markdown: str,
+        citations: list[dict[str, Any]],
+        brand: dict[str, Any],
+    ) -> dict[str, Any]:
+        return await judge_surface_answer(
+            prompt_text=prompt_text,
+            surface=surface,
+            raw_markdown=raw_markdown,
+            citations=citations,
+            organic_top10=[],
+            brand=brand,
+            calibration_version=self.calibration_version,
+            domain_overrides=self.domain_overrides,
+            framing_few_shots=self.framing_few_shots,
+        )
+
+
+class BridgeMatcherCandidateModel(weave.Model):
+    """Wraps candidate Bridge Thresholds as a weave.Model for Weave Evaluations."""
+
+    version_label: str
+    min_embedding_score: float = 0.78
+    min_token_score: float = 0.48
+    embedding_veto_floor: float = 0.70
+
+    @weave.op()
+    def predict(
+        self,
+        source_text: str,
+        candidate_query: str,
+        token_similarity: float,
+        embedding_cosine: float | None,
+    ) -> dict[str, Any]:
+        return evaluate_bridge_pair_with_thresholds(
+            token_similarity=token_similarity,
+            embedding_cosine=embedding_cosine,
+            is_exact=source_text.strip().lower() == candidate_query.strip().lower(),
+            min_embedding_score=self.min_embedding_score,
+            min_token_score=self.min_token_score,
+            embedding_veto_floor=self.embedding_veto_floor,
+        )
+
+
+@weave.op()
+def surface_human_agreement_scorer(
+    human_framing: str | None,
+    is_holdout: bool,
+    output: dict[str, Any],
+) -> dict[str, Any]:
+    if not human_framing:
+        return {}
+    matched = output.get("framing") == human_framing
+    res: dict[str, Any] = {"framing_agreement": matched}
+    if is_holdout:
+        res["holdout_framing_agreement"] = matched
+    return res
+
+
+@weave.op()
+def bridge_human_agreement_scorer(
+    human_verdict: str,
+    output: dict[str, Any],
+) -> dict[str, Any]:
+    if human_verdict == "related_but_broad":
+        return {}
+    expected_accept = human_verdict == "same_intent"
+    actual_accept = bool(output.get("accepted"))
+    return {
+        "bridge_decision_agreement": actual_accept == expected_accept,
+        "true_positive": expected_accept and actual_accept,
+        "false_positive": (not expected_accept) and actual_accept,
+        "false_negative": expected_accept and (not actual_accept),
+    }
+
+
+def _sweep_bridge_thresholds(
+    labeled_bridge_rows: list[dict[str, Any]],
+    current_cal: dict[str, Any],
+) -> tuple[tuple[float, float, float], dict[str, float], dict[str, float]]:
+    """Finds (min_embedding, min_token, veto_floor) maximizing F1 (tie-break: precision) on human grades."""
+    cur_tuple = (
+        float(current_cal["min_embedding_score"]),
+        float(current_cal["min_token_score"]),
+        float(current_cal["embedding_veto_floor"]),
+    )
+
+    def _eval_tuple(tup: tuple[float, float, float]) -> dict[str, float]:
+        strict = [r for r in labeled_bridge_rows if r["human_verdict"] in ("same_intent", "wrong_intent")]
+        if not strict:
+            return {"f1": 1.0, "precision": 1.0, "recall": 1.0, "agreement": 1.0}
+        tp = fp = fn = tn = 0
+        for r in strict:
+            pred = evaluate_bridge_pair_with_thresholds(
+                token_similarity=r["token_similarity"],
+                embedding_cosine=r["embedding_cosine"],
+                is_exact=r["source_text"].strip().lower() == r["candidate_query"].strip().lower(),
+                min_embedding_score=tup[0],
+                min_token_score=tup[1],
+                embedding_veto_floor=tup[2],
+            )["accepted"]
+            truth = r["human_verdict"] == "same_intent"
+            if pred and truth:
+                tp += 1
+            elif pred and not truth:
+                fp += 1
+            elif (not pred) and truth:
+                fn += 1
+            else:
+                tn += 1
+        prec = tp / (tp + fp) if (tp + fp) > 0 else (1.0 if fn == 0 else 0.0)
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 1.0
+        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else (1.0 if (fp == 0 and fn == 0) else 0.0)
+        acc = (tp + tn) / len(strict)
+        return {
+            "f1": round(f1, 4),
+            "precision": round(prec, 4),
+            "recall": round(rec, 4),
+            "agreement": round(acc, 4),
+        }
+
+    baseline_metrics = _eval_tuple(cur_tuple)
+    if not labeled_bridge_rows:
+        return cur_tuple, baseline_metrics, baseline_metrics
+
+    best_tuple = cur_tuple
+    best_metrics = baseline_metrics
+    candidates = {
+        cur_tuple,
+        *(
+            (emb, tok, veto)
+            for emb in (0.74, 0.78, 0.81, 0.84)
+            for tok in (0.45, 0.48, 0.54, 0.60, 0.68)
+            for veto in (0.66, 0.70, 0.74, 0.78)
+        ),
+    }
+    for cand in sorted(candidates):
+        m = _eval_tuple(cand)
+        if (m["f1"], m["precision"], m["agreement"]) > (
+            best_metrics["f1"],
+            best_metrics["precision"],
+            best_metrics["agreement"],
+        ):
+            best_tuple = cand
+            best_metrics = m
+
+    return best_tuple, baseline_metrics, best_metrics
+
+
+async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any]:
+    """
+    1. Syncs Weave UI ratings,
+    2. Builds Golden + Holdout split + 12-prompt Canary comparison set,
+    3. Evaluates Active (vK) vs Candidate (vK+1) in Weave Evaluations on identical Dataset refs,
+    4. Auto-blocks regressions or promotes vK+1 into calibration_versions.
+    """
+    sync_stats = sync_annotations_from_weave()
+    active_cal = get_active_calibration()
+    brand = get_brand_profile()
+    canary_ids = ensure_canary_prompt_ids(12)
+
+    with get_conn() as conn:
+        surf_ann_rows = conn.execute(
+            """
+            SELECT ha.*, pr.surface, pr.raw_markdown, pr.citations_json, pr.framing AS current_framing, p.prompt_text AS full_prompt
+            FROM human_annotations ha
+            JOIN prompt_runs pr ON pr.id = ha.prompt_run_id
+            JOIN prompts p ON p.id = pr.prompt_id
+            WHERE ha.target_type = 'surface_run'
+            ORDER BY ha.id ASC
+            """
+        ).fetchall()
+        bridge_ann_rows = conn.execute(
+            "SELECT * FROM human_annotations WHERE target_type = 'bridge_match' ORDER BY id ASC"
+        ).fetchall()
+        merged_dom_ov = dict(active_cal.get("domain_overrides") or {})
+        for ha in surf_ann_rows:
+            merged_dom_ov.update(jloads(ha["domain_override_json"], {}))
+        max_ver_row = conn.execute("SELECT MAX(version_id) AS mv FROM calibration_versions").fetchone()
+        next_ver = int(max_ver_row["mv"] or 0) + 1
+
+    # Build Golden Surface Dataset with anti-overfitting holdout split when >= 6 rated items exist
+    labeled_framing_rows = [r for r in surf_ann_rows if r["human_framing"] in VALID_FRAMINGS]
+    use_holdout = len(labeled_framing_rows) >= 6
+
+    surface_eval_rows: list[dict[str, Any]] = []
+    candidate_few_shots: list[dict[str, Any]] = []
+
+    for idx, r in enumerate(labeled_framing_rows):
+        is_holdout = bool(use_holdout and idx % 2 == 1)
+        raw_md = str(r["raw_markdown"] or "")
+        h_label = str(r["human_framing"])
+        cur_label = str(r["current_framing"] or "neutral_mention")
+        surface_eval_rows.append(
+            {
+                "prompt_run_id": int(r["prompt_run_id"]),
+                "prompt_text": str(r["full_prompt"]),
+                "surface": str(r["surface"]),
+                "raw_markdown": raw_md,
+                "citations": jloads(r["citations_json"], []),
+                "brand": brand,
+                "human_framing": h_label,
+                "is_holdout": is_holdout,
+            }
+        )
+        if not is_holdout and (cur_label != h_label or str(r["note"] or "").strip()):
+            candidate_few_shots.append(
+                {
+                    "prompt_text": str(r["full_prompt"])[:160],
+                    "answer_excerpt": raw_md[:240],
+                    "wrong_framing": cur_label,
+                    "human_framing": h_label,
+                    "note": str(r["note"] or ""),
+                }
+            )
+
+    if not candidate_few_shots:
+        candidate_few_shots = list(active_cal.get("framing_few_shots") or [])
+    else:
+        # Prioritize examples with explanatory notes, keep up to 6
+        candidate_few_shots.sort(key=lambda x: 1 if x.get("note") else 0, reverse=True)
+        candidate_few_shots = candidate_few_shots[:6]
+
+    # Build Golden Bridge Dataset & sweep thresholds
+    from app.bridge import _token_similarity, compute_pair_embedding_cosine
+
+    bridge_eval_rows: list[dict[str, Any]] = []
+    for br in bridge_ann_rows:
+        stxt = str(br["source_text"])
+        cq = str(br["candidate_query"])
+        bridge_eval_rows.append(
+            {
+                "source_text": stxt,
+                "candidate_query": cq,
+                "token_similarity": _token_similarity(stxt, cq),
+                "embedding_cosine": compute_pair_embedding_cosine(stxt, cq),
+                "human_verdict": str(br["bridge_verdict"]),
+            }
+        )
+
+    (best_emb, best_tok, best_veto), bridge_before, bridge_after = _sweep_bridge_thresholds(
+        bridge_eval_rows, active_cal
+    )
+
+    # Evaluate Active (vK) vs Candidate (vK+1) on Golden Surface Set (and publish formal Weave Evaluation when online)
+    active_surf_model = SurfaceScorerCandidateModel(
+        version_label=active_cal["label"],
+        calibration_version=int(active_cal["version_id"]),
+        domain_overrides=active_cal.get("domain_overrides") or {},
+        framing_few_shots=active_cal.get("framing_few_shots") or [],
+    )
+    cand_label = f"v{next_ver} (Human-Calibrated)"
+    cand_surf_model = SurfaceScorerCandidateModel(
+        version_label=cand_label,
+        calibration_version=next_ver,
+        domain_overrides=merged_dom_ov,
+        framing_few_shots=candidate_few_shots,
+    )
+
+    client = ensure_weave_ready()
+    weave_eval_url = get_weave_urls()["evaluations_url"]
+
+    surf_before_acc = 1.0
+    surf_after_acc = 1.0
+    holdout_before_acc: float | None = None
+    holdout_after_acc: float | None = None
+
+    if surface_eval_rows:
+        if client is not None:
+            try:
+                ds_obj = weave.Dataset(name="golden-surface-judgments", rows=surface_eval_rows)
+                ds_ref = weave.publish(ds_obj)
+                ev = weave.Evaluation(
+                    name="seo-surface-judge-calibration",
+                    dataset=ds_ref,
+                    scorers=[surface_human_agreement_scorer],
+                )
+                s_base = await ev.evaluate(
+                    active_surf_model,
+                    __weave={"display_name": f"Surface Judge | {active_cal['label']}"},
+                )
+                s_cand = await ev.evaluate(
+                    cand_surf_model,
+                    __weave={"display_name": f"Surface Judge | {cand_label}"},
+                )
+                sc_b = s_base.get("surface_human_agreement_scorer") or {}
+                sc_a = s_cand.get("surface_human_agreement_scorer") or {}
+                surf_before_acc = float((sc_b.get("framing_agreement") or {}).get("true_fraction", 0.0))
+                surf_after_acc = float((sc_a.get("framing_agreement") or {}).get("true_fraction", 0.0))
+                if use_holdout:
+                    holdout_before_acc = float(
+                        (sc_b.get("holdout_framing_agreement") or {}).get("true_fraction", 0.0)
+                    )
+                    holdout_after_acc = float(
+                        (sc_a.get("holdout_framing_agreement") or {}).get("true_fraction", 0.0)
+                    )
+            except Exception as exc:
+                logger.warning("Online Weave surface evaluation fallback to local: %s", redact_secrets(exc))
+                client = None
+
+        if client is None:
+            b_hits = a_hits = hb_hits = ha_hits = h_total = 0
+            for row in surface_eval_rows:
+                pb = await active_surf_model.predict(
+                    row["prompt_text"], row["surface"], row["raw_markdown"], row["citations"], row["brand"]
+                )
+                pa = await cand_surf_model.predict(
+                    row["prompt_text"], row["surface"], row["raw_markdown"], row["citations"], row["brand"]
+                )
+                ok_b = pb["framing"] == row["human_framing"]
+                ok_a = pa["framing"] == row["human_framing"]
+                b_hits += int(ok_b)
+                a_hits += int(ok_a)
+                if row["is_holdout"]:
+                    h_total += 1
+                    hb_hits += int(ok_b)
+                    ha_hits += int(ok_a)
+            surf_before_acc = round(b_hits / len(surface_eval_rows), 4)
+            surf_after_acc = round(a_hits / len(surface_eval_rows), 4)
+            if h_total > 0:
+                holdout_before_acc = round(hb_hits / h_total, 4)
+                holdout_after_acc = round(ha_hits / h_total, 4)
+
+    if bridge_eval_rows and ensure_weave_ready() is not None:
+        try:
+            b_ds = weave.publish(weave.Dataset(name="golden-bridge-matches", rows=bridge_eval_rows))
+            b_ev = weave.Evaluation(
+                name="seo-bridge-matcher-calibration",
+                dataset=b_ds,
+                scorers=[bridge_human_agreement_scorer],
+            )
+            await b_ev.evaluate(
+                BridgeMatcherCandidateModel(
+                    version_label=active_cal["label"],
+                    min_embedding_score=float(active_cal["min_embedding_score"]),
+                    min_token_score=float(active_cal["min_token_score"]),
+                    embedding_veto_floor=float(active_cal["embedding_veto_floor"]),
+                ),
+                __weave={"display_name": f"Bridge Matcher | {active_cal['label']}"},
+            )
+            await b_ev.evaluate(
+                BridgeMatcherCandidateModel(
+                    version_label=cand_label,
+                    min_embedding_score=best_emb,
+                    min_token_score=best_tok,
+                    embedding_veto_floor=best_veto,
+                ),
+                __weave={"display_name": f"Bridge Matcher | {cand_label}"},
+            )
+        except Exception as exc:
+            logger.debug("Online Weave bridge eval skipped: %s", redact_secrets(exc))
+
+    # Fast 12-Prompt Canary Comparison on stored runs (shows concrete flips without running all 226 prompts!)
+    canary_flips: list[dict[str, Any]] = []
+    if canary_ids:
+        placeholders = ",".join("?" for _ in canary_ids)
+        with get_conn() as conn:
+            c_runs = conn.execute(
+                f"""
+                SELECT pr.id, pr.surface, pr.raw_markdown, pr.citations_json, pr.framing AS old_framing,
+                       pr.brand_cited AS old_cited, p.prompt_text
+                FROM prompt_runs pr
+                JOIN prompts p ON p.id = pr.prompt_id
+                WHERE pr.prompt_id IN ({placeholders})
+                LIMIT 24
+                """,
+                tuple(canary_ids),
+            ).fetchall()
+        for cr in c_runs:
+            pa = await cand_surf_model.predict(
+                str(cr["prompt_text"]),
+                str(cr["surface"]),
+                str(cr["raw_markdown"]),
+                jloads(cr["citations_json"], []),
+                brand,
+            )
+            if pa["framing"] != cr["old_framing"] or bool(pa["brand_cited"]) != bool(cr["old_cited"]):
+                canary_flips.append(
+                    {
+                        "prompt_run_id": int(cr["id"]),
+                        "surface": str(cr["surface"]),
+                        "prompt_text": str(cr["prompt_text"])[:110],
+                        "before_framing": str(cr["old_framing"]),
+                        "after_framing": pa["framing"],
+                        "before_cited": bool(cr["old_cited"]),
+                        "after_cited": bool(pa["brand_cited"]),
+                    }
+                )
+
+    # Automatic Regression Gate
+    primary_surf_before = holdout_before_acc if holdout_before_acc is not None else surf_before_acc
+    primary_surf_after = holdout_after_acc if holdout_after_acc is not None else surf_after_acc
+    composite_before = 0.5 * primary_surf_before + 0.5 * bridge_before["f1"]
+    composite_after = 0.5 * primary_surf_after + 0.5 * bridge_after["f1"]
+
+    regressed = composite_after < (composite_before - 0.001)
+    promoted = bool(force_promote or not regressed)
+
+    eval_summary = {
+        "compared_against_version": active_cal["version_id"],
+        "compared_against_label": active_cal["label"],
+        "rated_surface_count": len(surface_eval_rows),
+        "rated_bridge_count": len(bridge_eval_rows),
+        "surface_framing_agreement_before": round(surf_before_acc, 4),
+        "surface_framing_agreement_after": round(surf_after_acc, 4),
+        "holdout_agreement_before": round(holdout_before_acc, 4) if holdout_before_acc is not None else None,
+        "holdout_agreement_after": round(holdout_after_acc, 4) if holdout_after_acc is not None else None,
+        "bridge_f1_before": bridge_before["f1"],
+        "bridge_f1_after": bridge_after["f1"],
+        "bridge_precision_before": bridge_before["precision"],
+        "bridge_precision_after": bridge_after["precision"],
+        "canary_prompt_count": len(canary_ids),
+        "canary_flips": canary_flips[:10],
+        "weave_synced": sync_stats,
+        "promoted": promoted,
+        "regression_blocked": bool(regressed and not force_promote),
+    }
+
+    with get_conn() as conn:
+        if promoted:
+            conn.execute("UPDATE calibration_versions SET is_active = 0")
+        conn.execute(
+            """
+            INSERT INTO calibration_versions (
+                version_id, label, min_embedding_score, min_token_score,
+                embedding_veto_floor, domain_overrides_json, framing_few_shots_json,
+                canary_prompt_ids_json, cohort_dataset_refs_json, eval_summary_json,
+                weave_eval_url, regression_blocked, is_active
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                next_ver,
+                cand_label,
+                best_emb,
+                best_tok,
+                best_veto,
+                json.dumps(merged_dom_ov),
+                json.dumps(candidate_few_shots),
+                json.dumps(canary_ids),
+                json.dumps(active_cal.get("cohort_dataset_refs") or {}),
+                json.dumps(eval_summary),
+                weave_eval_url,
+                1 if (regressed and not force_promote) else 0,
+                1 if promoted else 0,
+            ),
+        )
+
+    if promoted and merged_dom_ov:
+        _refresh_stored_citation_categories(merged_dom_ov)
+
+    return {
+        "new_version_id": next_ver,
+        "promoted": promoted,
+        "regression_blocked": bool(regressed and not force_promote),
+        "active_calibration": get_active_calibration(),
+        "eval_summary": eval_summary,
+        "weave_eval_url": weave_eval_url,
+    }
+
+
+def activate_calibration_version(version_id: int) -> dict[str, Any]:
+    """1-click rollback or promotion to any historical calibration_versions snapshot."""
+    with get_conn() as conn:
+        target = conn.execute(
+            "SELECT * FROM calibration_versions WHERE version_id = ?",
+            (version_id,),
+        ).fetchone()
+        if not target:
+            raise ValueError(f"Calibration version v{version_id} not found")
+        conn.execute("UPDATE calibration_versions SET is_active = 0")
+        conn.execute(
+            "UPDATE calibration_versions SET is_active = 1 WHERE version_id = ?",
+            (version_id,),
+        )
+
+    active = get_active_calibration()
+    _refresh_stored_citation_categories(active.get("domain_overrides") or {})
+    return active
+
+
+# ============================================================================
+# LIVE COHORT / CANARY PROMPT RE-RUN WEAVE EVALUATION (PINNED DATASET REF)
+# ============================================================================
+def _get_or_pin_cohort_dataset(prompt_rows: list[dict[str, Any]]) -> Any:
+    """Reuses the exact Weave Dataset ref for an identical prompt_id cohort so Compare UI unlocks."""
+    sorted_ids = sorted(int(r["id"]) for r in prompt_rows)
+    cohort_hash = hashlib.sha1(",".join(map(str, sorted_ids)).encode("utf-8")).hexdigest()[:10]
+    det_rows = [
+        {
+            "prompt_id": int(r["id"]),
+            "prompt_text": str(r["prompt_text"]),
+            "seed_query": str(r["seed_query"] or ""),
+            "intent_type": str(r["intent_type"] or "evaluation"),
+        }
+        for r in sorted(prompt_rows, key=lambda x: int(x["id"]))
+    ]
+
+    cal = get_active_calibration()
+    refs_map = dict(cal.get("cohort_dataset_refs") or {})
+    saved_uri = refs_map.get(cohort_hash)
+    if saved_uri:
+        try:
+            return weave.ref(saved_uri).get()
+        except Exception:
+            pass
+
+    ds = weave.Dataset(name=f"prompt-cohort-{len(det_rows)}p-{cohort_hash}", rows=det_rows)
+    pub_ref = weave.publish(ds)
+    uri_fn = getattr(pub_ref, "uri", None)
+    uri_str = uri_fn() if callable(uri_fn) else str(pub_ref)
+    refs_map[cohort_hash] = uri_str
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE calibration_versions SET cohort_dataset_refs_json = ? WHERE version_id = ?",
+            (json.dumps(refs_map), int(cal["version_id"])),
+        )
+    return pub_ref
+
+
+@weave.op()
+def cohort_visibility_scorer(output: dict[str, Any]) -> dict[str, Any]:
+    surfaces = output.get("surfaces") or {}
+    if not surfaces:
+        return {}
+    runs = list(surfaces.values())
+    mentioned = sum(1 for r in runs if r.get("brand_mentioned"))
+    cited = sum(1 for r in runs if r.get("brand_cited"))
+    pos_framing = sum(
+        1 for r in runs if r.get("framing") in ("recommended_leader", "viable_alternative")
+    )
+    comp_cits = sum(
+        1
+        for r in runs
+        for c in (r.get("citations") or [])
+        if c.get("category") == "competitor"
+    )
+    n = len(runs)
+    return {
+        "any_surface_mentioned": mentioned > 0,
+        "any_surface_cited": cited > 0,
+        "surface_mention_rate": round(mentioned / n, 4),
+        "surface_citation_rate": round(cited / n, 4),
+        "positive_framing_rate": round(pos_framing / n, 4),
+        "competitor_citation_count": comp_cits,
+    }
+
+
+class StoredCohortSnapshotModel(weave.Model):
+    """Evaluates already-stored SQLite runs under a specific calibration version (Before Re-Run baseline)."""
+
+    version_label: str
+    calibration_version: int
+
+    @weave.op()
+    async def predict(self, prompt_id: int, prompt_text: str) -> dict[str, Any]:
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT pr.*
+                FROM prompt_runs pr
+                JOIN (
+                    SELECT surface, MAX(id) AS max_id
+                    FROM prompt_runs
+                    WHERE prompt_id = ?
+                    GROUP BY surface
+                ) latest ON latest.max_id = pr.id
+                """,
+                (prompt_id,),
+            ).fetchall()
+        surfaces_out: dict[str, Any] = {}
+        for r in rows:
+            surfaces_out[str(r["surface"])] = {
+                "brand_mentioned": bool(r["brand_mentioned"]),
+                "brand_cited": bool(r["brand_cited"]),
+                "framing": str(r["framing"] or "not_mentioned"),
+                "citations": jloads(r["citations_json"], []),
+            }
+        return {"prompt_id": prompt_id, "prompt_text": prompt_text, "surfaces": surfaces_out}
+
+
+class LiveCohortRunnerModel(weave.Model):
+    """Executes live surfaces + active calibrated judgment and saves results inside a Weave Evaluation."""
+
+    version_label: str
+    calibration_version: int
+    surfaces: list[str]
+
+    @weave.op()
+    async def predict(self, prompt_id: int, prompt_text: str) -> dict[str, Any]:
+        from app.surfaces import run_and_save_prompt_surfaces
+
+        res = await run_and_save_prompt_surfaces(prompt_id, self.surfaces)
+        by_surf = {r["surface"]: r for r in (res.get("saved_runs") or res.get("runs") or [])}
+        return {"prompt_id": prompt_id, "prompt_text": prompt_text, "surfaces": by_surf}
+
+
+async def log_cohort_weave_evaluation(
+    *,
+    prompt_ids: list[int],
+    surfaces: list[str] | None = None,
+    mode: str = "live",  # 'stored_snapshot' | 'live'
+    eval_tag: str = "",
+) -> dict[str, Any]:
+    """Logs a comparable Weave Evaluation on a pinned Dataset ref (either Stored Baseline or Live Re-Run)."""
+    from app.surfaces import SURFACE_RUNNERS, available_surfaces
+
+    if not prompt_ids:
+        prompt_ids = ensure_canary_prompt_ids(12)
+
+    placeholders = ",".join("?" for _ in prompt_ids)
+    with get_conn() as conn:
+        p_rows = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT * FROM prompts WHERE id IN ({placeholders}) ORDER BY id ASC",
+                tuple(prompt_ids),
+            ).fetchall()
+        ]
+    if not p_rows:
+        raise ValueError("No matching prompts found for cohort evaluation")
+
+    cal = get_active_calibration()
+    chosen_surfaces = [s for s in (surfaces or available_surfaces()) if s in SURFACE_RUNNERS]
+    client = ensure_weave_ready()
+
+    if client is None:
+        if mode == "live":
+            from app.surfaces import run_and_save_prompt_surfaces
+
+            for pr in p_rows:
+                await run_and_save_prompt_surfaces(int(pr["id"]), chosen_surfaces)
+        return {
+            "weave_active": False,
+            "prompt_count": len(p_rows),
+            "mode": mode,
+            "weave_eval_url": "",
+        }
+
+    ds_ref = _get_or_pin_cohort_dataset(p_rows)
+    ev = weave.Evaluation(
+        name=f"prompt-cohort-{len(p_rows)}p",
+        dataset=ds_ref,
+        scorers=[cohort_visibility_scorer],
+    )
+
+    tag_suffix = f" ({eval_tag})" if eval_tag else ""
+    if mode == "stored_snapshot":
+        model_obj: weave.Model = StoredCohortSnapshotModel(
+            version_label=cal["label"],
+            calibration_version=int(cal["version_id"]),
+        )
+        disp = f"Stored Baseline | {cal['label']}{tag_suffix}"
+    else:
+        model_obj = LiveCohortRunnerModel(
+            version_label=cal["label"],
+            calibration_version=int(cal["version_id"]),
+            surfaces=chosen_surfaces,
+        )
+        disp = f"Live Re-Run | {cal['label']}{tag_suffix}"
+
+    summary = await ev.evaluate(model_obj, __weave={"display_name": disp})
+    eval_url = get_weave_urls()["evaluations_url"]
+    return {
+        "weave_active": True,
+        "mode": mode,
+        "display_name": disp,
+        "prompt_count": len(p_rows),
+        "summary": summary,
+        "weave_eval_url": eval_url,
+    }
+
+
+async def backfill_stored_runs_to_weave(
+    *,
+    limit: int = 36,
+    snapshot_baseline_eval: bool = True,
+) -> dict[str, Any]:
+    """
+    Scores stored SQLite prompt_runs (prioritizing the 12 Canary prompts) through judge_surface_answer
+    and logs non-exact bridge matches without spending any SerpApi or web_search credits.
+    """
+    cal = get_active_calibration()
+    brand = get_brand_profile()
+    canary_ids = ensure_canary_prompt_ids(12)
+
+    canary_order = (
+        f"CASE WHEN pr.prompt_id IN ({','.join(map(str, canary_ids))}) THEN 0 ELSE 1 END,"
+        if canary_ids
+        else ""
+    )
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT pr.*, p.prompt_text
+            FROM prompt_runs pr
+            JOIN prompts p ON p.id = pr.prompt_id
+            ORDER BY {canary_order} pr.id DESC
+            LIMIT ?
+            """,
+            (max(1, min(limit, 300)),),
+        ).fetchall()
+
+    updated = 0
+    for r in rows:
+        judged = await execute_surface_judgment(
+            prompt_text=str(r["prompt_text"]),
+            surface=str(r["surface"]),
+            raw_markdown=str(r["raw_markdown"]),
+            citations=jloads(r["citations_json"], []),
+            organic_top10=jloads(r["organic_top10_json"], []),
+            brand=brand,
+            cal=cal,
+        )
+        with get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE prompt_runs
+                SET brand_cited = ?, citations_json = ?, framing = ?, framing_rationale = ?,
+                    weave_call_id = CASE WHEN ? != '' THEN ? ELSE weave_call_id END,
+                    weave_trace_url = CASE WHEN ? != '' THEN ? ELSE weave_trace_url END
+                WHERE id = ?
+                """,
+                (
+                    1 if judged["brand_cited"] else 0,
+                    json.dumps(judged["citations"]),
+                    judged["framing"],
+                    judged["framing_rationale"],
+                    judged["weave_call_id"],
+                    judged["weave_call_id"],
+                    judged["weave_trace_url"],
+                    judged["weave_trace_url"],
+                    int(r["id"]),
+                ),
+            )
+        updated += 1
+
+    # Also trace up to 25 non-exact bridge matches so Weave Traces has bridge candidates ready to grade
+    from app.bridge import get_keyword_bridge, trace_sample_bridge_matches
+
+    traced_bridge = trace_sample_bridge_matches(limit=25)
+    _ = get_keyword_bridge(only_connected=True, limit=25)
+
+    snap_eval = None
+    if snapshot_baseline_eval and canary_ids and ensure_weave_ready() is not None:
+        try:
+            snap_eval = await log_cohort_weave_evaluation(
+                prompt_ids=canary_ids,
+                mode="stored_snapshot",
+                eval_tag="Canary Snapshot",
+            )
+        except Exception as exc:
+            logger.debug("Baseline cohort snapshot skipped: %s", redact_secrets(exc))
+
+    return {
+        "rescored_surface_runs": updated,
+        "traced_bridge_matches": traced_bridge,
+        "canary_prompt_ids": canary_ids,
+        "baseline_cohort_eval": snap_eval,
+        "weave_urls": get_weave_urls(),
+    }
+
+
+def get_weave_calibration_state() -> dict[str, Any]:
+    active = get_active_calibration()
+    versions = list_calibration_versions()
+    annotations = list_human_annotations(limit=60)
+    canary_ids = ensure_canary_prompt_ids(12)
+    urls = get_weave_urls()
+    return {
+        "weave_configured": bool(get_settings().wandb_api_key.strip()),
+        "weave_project": get_settings().weave_project_path,
+        "weave_urls": urls,
+        "active_calibration": active,
+        "versions": versions,
+        "annotation_count": len(annotations),
+        "annotations": annotations,
+        "canary_prompt_ids": canary_ids,
+    }
+
+
+def list_weave_disagreements() -> list[dict[str, Any]]:
+    """Returns human-graded items where the scorer disagreed or a correction note was left (for MCP / coding agents)."""
+    out: list[dict[str, Any]] = []
+    with get_conn() as conn:
+        s_rows = conn.execute(
+            """
+            SELECT ha.*, pr.surface, pr.framing AS model_framing, pr.rank_display, p.prompt_text AS full_prompt
+            FROM human_annotations ha
+            LEFT JOIN prompt_runs pr ON pr.id = ha.prompt_run_id
+            LEFT JOIN prompts p ON p.id = pr.prompt_id
+            ORDER BY ha.id DESC
+            """
+        ).fetchall()
+    for r in s_rows:
+        is_disagreement = (
+            r["mention_rank_ok"] == 0
+            or r["citation_bucket_ok"] == 0
+            or (r["human_framing"] and r["model_framing"] and r["human_framing"] != r["model_framing"])
+            or r["bridge_verdict"] == "wrong_intent"
+            or bool(str(r["note"] or "").strip())
+        )
+        if is_disagreement:
+            out.append(
+                {
+                    **_serialize_annotation(r),
+                    "surface": r["surface"],
+                    "model_framing": r["model_framing"],
+                    "rank_display": r["rank_display"],
+                }
+            )
+    return out

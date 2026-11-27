@@ -471,3 +471,151 @@ async def test_bridge_query_prompt_fanout_and_page_aggregation(
             )
             assert len(audit_page["related_prompts"]) >= 1
 
+
+@pytest.mark.asyncio
+async def test_weave_human_feedback_wrong_intent_suppression_calibration_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.weave_ops as weave_ops
+    from app.scorer import classify_domain_category
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "weave_loop.db"))
+    monkeypatch.setattr(settings, "railway_environment", "")
+    monkeypatch.setattr(settings, "app_password", "")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "wandb_api_key", "")
+
+    purged_ids: list[str] = []
+
+    class _FakeFeedback:
+        def purge(self, fid: str) -> None:
+            purged_ids.append(fid)
+
+    class _FakeCall:
+        feedback = _FakeFeedback()
+
+    class _FakeWeaveClient:
+        def get_call(self, _cid: str) -> _FakeCall:
+            return _FakeCall()
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.post("/api/demo/load")
+
+            # 1. Surface human grade + domain category override
+            prompts = (await client.get("/api/prompts")).json()["prompts"]
+            first_pid = prompts[0]["id"]
+            detail = (await client.get(f"/api/prompts/{first_pid}")).json()
+            chatgpt_run = detail["surfaces"]["chatgpt"]
+
+            fb_res = await client.post(
+                "/api/weave/feedback",
+                json={
+                    "target_type": "surface_run",
+                    "prompt_run_id": chatgpt_run["id"],
+                    "mention_rank_ok": True,
+                    "citation_bucket_ok": False,
+                    "human_framing": "negative_caveat",
+                    "domain_override_domain": "mystery-rival.io",
+                    "domain_override_category": "competitor",
+                    "note": "Warned about pricing enterprise lock-in",
+                },
+            )
+            assert fb_res.status_code == 200
+            ann_id = fb_res.json()["id"]
+
+            # Domain override immediately active in scorer!
+            assert classify_domain_category("mystery-rival.io", "acme-seo.io", []) == "competitor"
+
+            # Effective framing immediately reflected on prompt detail
+            updated_detail = (await client.get(f"/api/prompts/{first_pid}")).json()
+            assert updated_detail["surfaces"]["chatgpt"]["framing"] == "negative_caveat"
+            assert updated_detail["surfaces"]["chatgpt"]["human_verified"] is True
+
+            # 2. Bridge match human grade: wrong_intent immediately suppresses noisy match!
+            bridge_before = (await client.get("/api/bridge?only_connected=true")).json()
+            audit_q = next(q for q in bridge_before["queries"] if q["query"] == "technical seo audit checklist")
+            fanout_txt = audit_q["fanout_details"][0]["fanout_query"]
+
+            bad_bridge = await client.post(
+                "/api/weave/feedback",
+                json={
+                    "target_type": "bridge_match",
+                    "source_text": fanout_txt,
+                    "source_kind": "fanout",
+                    "matched_gsc_query": "technical seo audit checklist",
+                    "match_method": "token",
+                    "similarity": 0.52,
+                    "bridge_verdict": "wrong_intent",
+                    "note": "Noisy lexical overlap",
+                },
+            )
+            assert bad_bridge.status_code == 200
+            bad_bridge_id = bad_bridge.json()["id"]
+
+            bridge_after = (await client.get("/api/bridge?only_connected=true")).json()
+            audit_after = next(
+                (q for q in bridge_after["queries"] if q["query"] == "technical seo audit checklist"),
+                None,
+            )
+            if audit_after:
+                assert all(fd["fanout_query"] != fanout_txt for fd in audit_after["fanout_details"])
+
+            # Add one positive bridge match so calibration sweeps thresholds across pos + neg examples
+            await client.post(
+                "/api/weave/feedback",
+                json={
+                    "target_type": "bridge_match",
+                    "source_text": "technical seo audit checklist",
+                    "source_kind": "prompt",
+                    "matched_gsc_query": "technical seo audit checklist",
+                    "match_method": "exact",
+                    "similarity": 1.0,
+                    "bridge_verdict": "same_intent",
+                },
+            )
+
+            # 3. Run Calibration (v0 -> v1) and verify Before-vs-After improvement & promotion
+            cal = await client.post("/api/weave/calibrate", json={"force_promote": False})
+            assert cal.status_code == 200
+            cal_json = cal.json()
+            assert cal_json["new_version_id"] == 1
+            assert cal_json["promoted"] is True
+            assert (
+                cal_json["eval_summary"]["bridge_f1_after"]
+                >= cal_json["eval_summary"]["bridge_f1_before"]
+            )
+
+            state_v1 = (await client.get("/api/weave/state")).json()
+            assert state_v1["active_calibration"]["version_id"] == 1
+            assert len(state_v1["active_calibration"]["framing_few_shots"]) >= 1
+
+            # 4. 1-Click Rollback back to Factory Baseline v0
+            rb = await client.post("/api/weave/rollback/0")
+            assert rb.status_code == 200
+            assert rb.json()["version_id"] == 0
+            state_v0 = (await client.get("/api/weave/state")).json()
+            assert state_v0["active_calibration"]["version_id"] == 0
+
+            # 5. Undo individual human grades (verifying Weave feedback purge hook when call_id exists)
+            from app.db import get_conn
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE human_annotations SET weave_call_id = 'call-123', weave_feedback_ids_json = '[\"fb-abc\"]' WHERE id = ?",
+                    (ann_id,),
+                )
+            monkeypatch.setattr(weave_ops, "ensure_weave_ready", lambda: _FakeWeaveClient())
+
+            undo_surf = await client.delete(f"/api/weave/feedback/{ann_id}")
+            assert undo_surf.status_code == 200
+            assert "fb-abc" in purged_ids
+
+            undo_bridge = await client.delete(f"/api/weave/feedback/{bad_bridge_id}")
+            assert undo_bridge.status_code == 200
+            bridge_restored = (await client.get("/api/bridge?only_connected=true")).json()
+            audit_restored = next(q for q in bridge_restored["queries"] if q["query"] == "technical seo audit checklist")
+            assert any(fd["fanout_query"] == fanout_txt for fd in audit_restored["fanout_details"])
+
+

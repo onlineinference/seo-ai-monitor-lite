@@ -20,7 +20,7 @@ import { OpportunitiesSyncTab } from "./components/OpportunitiesSyncTab";
 const TABS = [
   { id: "prompts", label: "1. Prompt Monitor (AIO · AI Mode · OpenAI Web)", icon: MessageSquare },
   { id: "bridge", label: "2. GSC & SERP Keyword Bridge", icon: Layers },
-  { id: "opportunities", label: "3. Opportunities & Data Sync", icon: TrendingUp },
+  { id: "opportunities", label: "3. Opportunities, Sync & Weave Eval", icon: TrendingUp },
 ] as const;
 
 type TabId = (typeof TABS)[number]["id"];
@@ -219,6 +219,19 @@ export function App() {
               <CheckCircle2 className="w-3 h-3" />
               GSC API {status?.gsc_api_configured ? "Ready" : "Missing"}
             </span>
+            <button
+              onClick={() => setActiveTab("opportunities")}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border transition-colors ${
+                status?.weave_configured
+                  ? "border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200"
+                  : "border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-400"
+              }`}
+              title="Open W&B Weave Scorer Calibration, Canary Evaluations & Rollback"
+            >
+              <Sparkles className="w-3 h-3" />
+              Weave {status?.weave_configured ? `v${status.active_calibration_version ?? 0}` : "Local"}
+              {(status?.annotation_count ?? 0) > 0 ? ` · ${status?.annotation_count} graded` : ""}
+            </button>
             <button
               disabled={demoMutation.isPending}
               onClick={() => demoMutation.mutate()}

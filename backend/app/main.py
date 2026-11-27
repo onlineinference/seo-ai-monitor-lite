@@ -44,7 +44,13 @@ from app.bridge import (
     synthesize_prompts_from_gsc,
 )
 from app.config import get_settings, redact_secrets
-from app.db import get_brand_profile, get_conn, init_db, save_brand_profile
+from app.db import (
+    get_active_calibration,
+    get_brand_profile,
+    get_conn,
+    init_db,
+    save_brand_profile,
+)
 from app.demo_seed import load_demo_project
 from app.gsc import (
     get_gsc_data_mode,
@@ -57,6 +63,19 @@ from app.surfaces import (
     available_surfaces,
     enrich_query_serp_signals,
     run_and_save_prompt_surfaces,
+)
+from app.weave_ops import (
+    activate_calibration_version,
+    backfill_stored_runs_to_weave,
+    ensure_canary_prompt_ids,
+    ensure_weave_ready,
+    get_weave_calibration_state,
+    get_weave_urls,
+    list_weave_disagreements,
+    log_cohort_weave_evaluation,
+    record_human_feedback,
+    run_calibration_cycle,
+    undo_human_feedback,
 )
 
 # Re-export for backwards-compatible test access
@@ -96,6 +115,7 @@ def _find_static_dist() -> Path | None:
 @asynccontextmanager
 async def api_lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
+    ensure_weave_ready()
     yield
 
 
@@ -150,6 +170,35 @@ class BulkPromptsPayload(BaseModel):
 class RunPromptsPayload(BaseModel):
     prompt_ids: list[int] | None = None
     surfaces: list[str] | None = None
+    log_weave_eval: bool = False
+    eval_tag: str = ""
+
+
+class WeaveFeedbackPayload(BaseModel):
+    target_type: str  # 'surface_run' | 'bridge_match'
+    prompt_run_id: int | None = None
+    mention_rank_ok: bool | None = None
+    citation_bucket_ok: bool | None = None
+    human_framing: str | None = None
+    domain_override_domain: str = ""
+    domain_override_category: str = ""
+    source_text: str = ""
+    source_kind: str = "prompt"
+    matched_gsc_query: str = ""
+    matched_top_page: str = ""
+    match_method: str = ""
+    similarity: float | None = None
+    bridge_verdict: str | None = None
+    note: str = ""
+
+
+class WeaveCalibratePayload(BaseModel):
+    force_promote: bool = False
+
+
+class WeaveBackfillPayload(BaseModel):
+    limit: int = 36
+    snapshot_baseline_eval: bool = True
 
 
 class AdhocCheckPayload(BaseModel):
@@ -215,13 +264,21 @@ async def auth_check(
 async def api_status() -> dict[str, Any]:
     s = get_settings()
     gsc_configured = s.get_google_service_account_info() is not None
+    cal = get_active_calibration()
     with get_conn() as conn:
         gsc_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM gsc_rows").fetchone()["cnt"]
         prompt_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM prompts").fetchone()["cnt"]
+        ann_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM human_annotations").fetchone()["cnt"]
     return {
         "openai_configured": bool(s.openai_api_key),
         "serpapi_configured": bool(s.serpapi_key),
         "gsc_api_configured": gsc_configured,
+        "weave_configured": bool(s.wandb_api_key.strip()),
+        "weave_project": s.weave_project_path,
+        "weave_urls": get_weave_urls(),
+        "active_calibration_version": int(cal["version_id"]),
+        "active_calibration_label": str(cal["label"]),
+        "annotation_count": int(ann_cnt),
         "available_surfaces": available_surfaces(),
         "openai_model": s.openai_model,
         "gsc_row_count": int(gsc_cnt),
@@ -313,6 +370,8 @@ async def _start_background_scan_job(
     surfaces: list[str] | None,
     sync_gsc_first: bool = False,
     gsc_days: int = 28,
+    log_weave_eval: bool = False,
+    eval_tag: str = "",
 ) -> dict[str, Any]:
     global _current_job_id
     chosen = [s for s in (surfaces or available_surfaces()) if s in SURFACE_RUNNERS]
@@ -347,6 +406,7 @@ async def _start_background_scan_job(
         "total_prompts": len(ids),
         "completed_prompts": 0,
         "gsc_sync": None,
+        "weave_eval": None,
         "errors": [],
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "finished_at": None,
@@ -359,6 +419,17 @@ async def _start_background_scan_job(
             try:
                 s = get_settings()
                 brand = get_brand_profile()
+                if log_weave_eval and ids and bool(s.wandb_api_key.strip()):
+                    try:
+                        await log_cohort_weave_evaluation(
+                            prompt_ids=ids,
+                            surfaces=chosen,
+                            mode="stored_snapshot",
+                            eval_tag=f"Pre-Run ({eval_tag or 'Cohort'})",
+                        )
+                    except Exception:
+                        pass
+
                 if sync_gsc_first and s.get_google_service_account_info() and brand.get("gsc_site_url"):
                     try:
                         job_state["gsc_sync"] = await sync_gsc_api(days=gsc_days)
@@ -380,6 +451,18 @@ async def _start_background_scan_job(
 
                 await asyncio.gather(*[_one(pid) for pid in ids])
                 await ensure_semantic_embeddings()
+
+                if log_weave_eval and ids and bool(s.wandb_api_key.strip()):
+                    try:
+                        job_state["weave_eval"] = await log_cohort_weave_evaluation(
+                            prompt_ids=ids,
+                            surfaces=chosen,
+                            mode="stored_snapshot",
+                            eval_tag=eval_tag or "Post-Run Live",
+                        )
+                    except Exception as exc:
+                        job_state["weave_eval"] = {"error": redact_secrets(exc)}
+
                 job_state["status"] = (
                     "failed"
                     if ids and len(job_state["errors"]) >= len(ids) * len(chosen)
@@ -407,6 +490,8 @@ async def run_prompts(payload: RunPromptsPayload) -> dict[str, Any]:
         prompt_ids=payload.prompt_ids,
         surfaces=payload.surfaces,
         sync_gsc_first=False,
+        log_weave_eval=payload.log_weave_eval,
+        eval_tag=payload.eval_tag,
     )
 
 
@@ -491,6 +576,99 @@ async def synthesize_prompts(payload: SynthesizePayload) -> dict[str, Any]:
 @app.get("/api/opportunities", dependencies=[Depends(verify_passcode)])
 async def list_opportunities() -> dict[str, Any]:
     return {"opportunities": compute_opportunities()}
+
+
+@app.get("/api/weave/state", dependencies=[Depends(verify_passcode)])
+async def weave_state_route() -> dict[str, Any]:
+    return get_weave_calibration_state()
+
+
+@app.get("/api/weave/disagreements", dependencies=[Depends(verify_passcode)])
+async def weave_disagreements_route() -> dict[str, Any]:
+    return {"disagreements": list_weave_disagreements()}
+
+
+@app.post("/api/weave/feedback", dependencies=[Depends(verify_passcode)])
+async def weave_feedback_route(payload: WeaveFeedbackPayload) -> dict[str, Any]:
+    dom_ov: dict[str, str] = {}
+    if payload.domain_override_domain.strip() and payload.domain_override_category.strip():
+        dom_ov[payload.domain_override_domain.strip()] = payload.domain_override_category.strip()
+    try:
+        return await record_human_feedback(
+            {
+                "target_type": payload.target_type,
+                "prompt_run_id": payload.prompt_run_id,
+                "mention_rank_ok": payload.mention_rank_ok,
+                "citation_bucket_ok": payload.citation_bucket_ok,
+                "human_framing": payload.human_framing,
+                "domain_override": dom_ov,
+                "source_text": payload.source_text,
+                "source_kind": payload.source_kind,
+                "candidate_query": payload.matched_gsc_query,
+                "top_page": payload.matched_top_page,
+                "match_method": payload.match_method,
+                "similarity": payload.similarity,
+                "bridge_verdict": payload.bridge_verdict,
+                "note": payload.note,
+            }
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/weave/feedback/{annotation_id}", dependencies=[Depends(verify_passcode)])
+async def weave_undo_feedback_route(annotation_id: int) -> dict[str, Any]:
+    try:
+        return undo_human_feedback(annotation_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/weave/calibrate", dependencies=[Depends(verify_passcode)])
+async def weave_calibrate_route(payload: WeaveCalibratePayload | None = None) -> dict[str, Any]:
+    opts = payload or WeaveCalibratePayload()
+    try:
+        return await run_calibration_cycle(force_promote=opts.force_promote)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(exc)) from exc
+
+
+@app.post("/api/weave/rollback/{version_id}", dependencies=[Depends(verify_passcode)])
+async def weave_rollback_route(version_id: int) -> dict[str, Any]:
+    try:
+        return activate_calibration_version(version_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/weave/backfill", dependencies=[Depends(verify_passcode)])
+async def weave_backfill_route(payload: WeaveBackfillPayload | None = None) -> dict[str, Any]:
+    opts = payload or WeaveBackfillPayload()
+    try:
+        return await backfill_stored_runs_to_weave(
+            limit=max(3, min(opts.limit, 120)),
+            snapshot_baseline_eval=opts.snapshot_baseline_eval,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(exc)) from exc
+
+
+@app.post(
+    "/api/weave/run-canary",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(verify_passcode)],
+)
+async def weave_run_canary_route() -> dict[str, Any]:
+    canary_ids = ensure_canary_prompt_ids(size=12)
+    if not canary_ids:
+        raise HTTPException(status_code=400, detail="Add tracked prompts before running the Canary set.")
+    return await _start_background_scan_job(
+        prompt_ids=canary_ids,
+        surfaces=None,
+        sync_gsc_first=False,
+        log_weave_eval=True,
+        eval_tag="Canary 12-Prompt Live",
+    )
 
 
 @app.post(

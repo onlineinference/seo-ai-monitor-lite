@@ -8,12 +8,272 @@ import {
   MinusCircle,
   Play,
   Plus,
+  RotateCcw,
   Search,
   Sparkles,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   X,
 } from "lucide-react";
 import { api, ApiStatus, PromptMatrixItem } from "../api";
+
+const FRAMING_STYLES: Record<string, string> = {
+  recommended_leader: "bg-emerald-500/20 text-emerald-200 border-emerald-500/35",
+  viable_alternative: "bg-sky-500/20 text-sky-200 border-sky-500/35",
+  neutral_mention: "bg-slate-800 text-slate-300 border-slate-700",
+  negative_caveat: "bg-amber-500/20 text-amber-200 border-amber-500/35",
+  not_mentioned: "bg-slate-900 text-slate-500 border-slate-800",
+};
+
+const FRAMING_SHORT_LABELS: Record<string, string> = {
+  recommended_leader: "Leader",
+  viable_alternative: "Viable",
+  neutral_mention: "Neutral",
+  negative_caveat: "Caveat",
+  not_mentioned: "Not Mentioned",
+};
+
+function SurfaceFeedbackBox({
+  run,
+  onSaved,
+}: {
+  run: any;
+  onSaved: () => void;
+}) {
+  const existing = run.human_annotation;
+  const existingDomEntries = Object.entries(existing?.domain_override || {});
+  const [mentionOk, setMentionOk] = useState<boolean | null>(
+    existing?.mention_rank_ok ?? true
+  );
+  const [citeOk, setCiteOk] = useState<boolean | null>(
+    existing?.citation_bucket_ok ?? true
+  );
+  const [framing, setFraming] = useState<string>(
+    existing?.human_framing ||
+      run.framing ||
+      (run.brand_mentioned ? "neutral_mention" : "not_mentioned")
+  );
+  const [domTarget, setDomTarget] = useState<string>(
+    existingDomEntries[0]?.[0] || ""
+  );
+  const [domCat, setDomCat] = useState<string>(
+    String(existingDomEntries[0]?.[1] || "competitor")
+  );
+  const [note, setNote] = useState<string>(existing?.note || "");
+  const [flash, setFlash] = useState<string | null>(null);
+
+  useEffect(() => {
+    const ann = run.human_annotation;
+    const domEntries = Object.entries(ann?.domain_override || {});
+    setMentionOk(ann?.mention_rank_ok ?? true);
+    setCiteOk(ann?.citation_bucket_ok ?? true);
+    setFraming(
+      ann?.human_framing ||
+        run.framing ||
+        (run.brand_mentioned ? "neutral_mention" : "not_mentioned")
+    );
+    setDomTarget(domEntries[0]?.[0] || "");
+    setDomCat(String(domEntries[0]?.[1] || "competitor"));
+    setNote(ann?.note || "");
+  }, [run.id, run.framing, run.brand_mentioned, run.human_annotation]);
+
+  const saveMut = useMutation({
+    mutationFn: () =>
+      api.submitWeaveFeedback({
+        target_type: "surface_run",
+        prompt_run_id: run.id,
+        mention_rank_ok: mentionOk,
+        citation_bucket_ok: citeOk,
+        human_framing: framing,
+        domain_override_domain: domTarget,
+        domain_override_category: domTarget ? domCat : "",
+        note,
+      }),
+    onSuccess: () => {
+      setFlash("Saved to Weave + SQLite");
+      setTimeout(() => setFlash(null), 2500);
+      onSaved();
+    },
+  });
+
+  const undoMut = useMutation({
+    mutationFn: () => api.undoWeaveFeedback(existing.id),
+    onSuccess: () => {
+      setFlash("Reverted grade");
+      setTimeout(() => setFlash(null), 2500);
+      onSaved();
+    },
+  });
+
+  const uniqueDomains: string[] = Array.from(
+    new Set((run.citations || []).map((c: any) => String(c.domain || "")).filter(Boolean))
+  );
+
+  return (
+    <div className="pt-2.5 border-t border-slate-800 space-y-2 text-[11px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold text-amber-300 flex items-center gap-1">
+          <Sparkles className="w-3 h-3" />
+          Human Grade &rarr; W&amp;B Weave
+          {existing && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">
+              Graded
+            </span>
+          )}
+        </span>
+        {run.weave_trace_url && (
+          <a
+            href={run.weave_trace_url}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 text-[10px] text-amber-300 hover:underline"
+          >
+            Trace in Weave <ExternalLink className="w-2.5 h-2.5" />
+          </a>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 gap-1.5">
+        <div className="flex items-center justify-between rounded bg-slate-950/70 border border-slate-800 px-2 py-1">
+          <span className="text-slate-400">Rank:</span>
+          <div className="inline-flex gap-1">
+            <button
+              type="button"
+              onClick={() => setMentionOk(true)}
+              className={`p-1 rounded ${
+                mentionOk === true
+                  ? "bg-emerald-500/25 text-emerald-300"
+                  : "text-slate-500 hover:text-slate-300"
+              }`}
+              title="Mention & rank extraction is accurate"
+            >
+              <ThumbsUp className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setMentionOk(false)}
+              className={`p-1 rounded ${
+                mentionOk === false
+                  ? "bg-rose-500/25 text-rose-300"
+                  : "text-slate-500 hover:text-slate-300"
+              }`}
+              title="Mention or rank extraction is wrong"
+            >
+              <ThumbsDown className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between rounded bg-slate-950/70 border border-slate-800 px-2 py-1">
+          <span className="text-slate-400">Citations:</span>
+          <div className="inline-flex gap-1">
+            <button
+              type="button"
+              onClick={() => setCiteOk(true)}
+              className={`p-1 rounded ${
+                citeOk === true
+                  ? "bg-emerald-500/25 text-emerald-300"
+                  : "text-slate-500 hover:text-slate-300"
+              }`}
+              title="Citation domain buckets are accurate"
+            >
+              <ThumbsUp className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setCiteOk(false)}
+              className={`p-1 rounded ${
+                citeOk === false
+                  ? "bg-rose-500/25 text-rose-300"
+                  : "text-slate-500 hover:text-slate-300"
+              }`}
+              title="Citation domain bucket is wrong"
+            >
+              <ThumbsDown className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-1.5">
+        <span className="text-slate-400 shrink-0">Framing:</span>
+        <select
+          value={framing}
+          onChange={(e) => setFraming(e.target.value)}
+          className="flex-1 px-2 py-1 rounded bg-slate-950 border border-slate-800 text-slate-200 text-[11px]"
+        >
+          <option value="recommended_leader">Leader (Recommended #1 / Top Pick)</option>
+          <option value="viable_alternative">Viable (Positive Contender)</option>
+          <option value="neutral_mention">Neutral (Passing Mention)</option>
+          <option value="negative_caveat">Caveat (Warned / Drawbacks)</option>
+          <option value="not_mentioned">Not Mentioned</option>
+        </select>
+      </div>
+
+      {uniqueDomains.length > 0 && (
+        <div className="flex items-center gap-1">
+          <select
+            value={domTarget}
+            onChange={(e) => setDomTarget(e.target.value)}
+            className="flex-1 min-w-0 px-1.5 py-1 rounded bg-slate-950 border border-slate-800 text-slate-300 text-[10px]"
+          >
+            <option value="">Fix cited domain bucket (optional)...</option>
+            {uniqueDomains.map((d) => (
+              <option key={d} value={d}>
+                {d}
+              </option>
+            ))}
+          </select>
+          {domTarget && (
+            <select
+              value={domCat}
+              onChange={(e) => setDomCat(e.target.value)}
+              className="px-1.5 py-1 rounded bg-slate-950 border border-slate-800 text-amber-200 text-[10px]"
+            >
+              <option value="owned">Owned</option>
+              <option value="competitor">Competitor</option>
+              <option value="ugc_community">UGC</option>
+              <option value="review_directory">Directory</option>
+              <option value="editorial">Editorial</option>
+              <option value="local_pack">Local Pack</option>
+            </select>
+          )}
+        </div>
+      )}
+
+      <div className="flex items-center gap-1.5">
+        <input
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="Optional rubric note for few-shot calibration..."
+          className="flex-1 px-2 py-1 rounded bg-slate-950 border border-slate-800 text-slate-200 text-[11px]"
+        />
+        <button
+          type="button"
+          disabled={saveMut.isPending}
+          onClick={() => saveMut.mutate()}
+          className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-200 font-medium shrink-0"
+        >
+          {saveMut.isPending ? "..." : existing ? "Update" : "Save"}
+        </button>
+        {existing && (
+          <button
+            type="button"
+            disabled={undoMut.isPending}
+            onClick={() => undoMut.mutate()}
+            title="Undo grade and purge from W&B Weave"
+            className="p-1 rounded bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-300 shrink-0"
+          >
+            <RotateCcw className="w-3 h-3" />
+          </button>
+        )}
+      </div>
+
+      {flash && <div className="text-[10px] text-emerald-300">{flash}</div>}
+    </div>
+  );
+}
 
 const SURFACES = [
   { id: "ai_overview", label: "Google AI Overview", colLabel: "AI Overview", badge: "SerpApi SERP" },
@@ -62,6 +322,7 @@ export function PromptMonitorTab({
   const [showAdhoc, setShowAdhoc] = useState(false);
   const [adhocText, setAdhocText] = useState("");
   const [adhocResult, setAdhocResult] = useState<any | null>(null);
+  const [logWeaveEval, setLogWeaveEval] = useState(true);
   const [runError, setRunError] = useState<string | null>(null);
 
   const { data, isLoading } = useQuery({
@@ -154,7 +415,13 @@ export function PromptMonitorTab({
   });
 
   const runMut = useMutation({
-    mutationFn: (promptIds?: number[]) => api.runPrompts(promptIds),
+    mutationFn: (promptIds?: number[]) =>
+      api.runPrompts(
+        promptIds,
+        undefined,
+        Boolean(status.weave_configured && logWeaveEval),
+        promptIds?.length ? `Selected ${promptIds.length} Prompts` : "Full Cohort"
+      ),
     onSuccess: () => {
       setRunError(null);
       qc.invalidateQueries({ queryKey: ["current-job"] });
@@ -272,6 +539,23 @@ export function PromptMonitorTab({
         </div>
       )}
 
+      {jobState?.status === "completed" && jobState?.weave_eval?.weave_eval_url && (
+        <div className="rounded-xl border border-amber-500/35 bg-amber-950/25 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+          <span>
+            Logged Pre-Run vs Post-Run <strong>W&amp;B Weave Evaluation</strong> on{" "}
+            <span className="font-mono">{jobState.weave_eval.dataset_name}</span>
+          </span>
+          <a
+            href={jobState.weave_eval.weave_eval_url}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-100 font-medium"
+          >
+            Compare Before vs After in Weave <ExternalLink className="w-3 h-3" />
+          </a>
+        </div>
+      )}
+
       {bulkMessage && (
         <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300 flex items-center justify-between">
           <span>{bulkMessage}</span>
@@ -322,6 +606,20 @@ export function PromptMonitorTab({
             >
               <Sparkles className="w-3.5 h-3.5" /> Instant Live Test
             </button>
+            {status.weave_configured && (
+              <label
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-200 cursor-pointer"
+                title="Snapshots Pre-Run Baseline and Post-Run Live on a pinned Weave Dataset so you can compare Before vs After side-by-side in W&B Weave"
+              >
+                <input
+                  type="checkbox"
+                  checked={logWeaveEval}
+                  onChange={(e) => setLogWeaveEval(e.target.checked)}
+                  className="rounded border-amber-500/40 bg-slate-950"
+                />
+                Log Weave Eval
+              </label>
+            )}
             <button
               disabled={
                 runMut.isPending ||
@@ -616,6 +914,27 @@ export function PromptMonitorTab({
                               <MinusCircle className="w-3 h-3" /> Omitted
                             </span>
                           )}
+                          {(cell.framing && cell.framing !== "not_mentioned") || cell.human_verified ? (
+                            <div className="inline-flex items-center gap-1">
+                              {cell.framing && cell.framing !== "not_mentioned" && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[9px] uppercase tracking-wide ${
+                                    FRAMING_STYLES[cell.framing] || FRAMING_STYLES.neutral_mention
+                                  }`}
+                                >
+                                  {FRAMING_SHORT_LABELS[cell.framing] || cell.framing}
+                                </span>
+                              )}
+                              {cell.human_verified && (
+                                <span
+                                  title="Human-verified grade synced to W&B Weave"
+                                  className="px-1 py-0.5 rounded bg-amber-500/20 text-amber-200 text-[9px]"
+                                >
+                                  ✓ Graded
+                                </span>
+                              )}
+                            </div>
+                          ) : null}
                           {s.id === "ai_overview" && cell.brand_organic_position && (
                             <span className="text-[10px] text-sky-300">
                               Organic #{cell.brand_organic_position}
@@ -733,6 +1052,26 @@ export function PromptMonitorTab({
                           </p>
                         ) : (
                           <>
+                            <div className="flex flex-wrap items-center justify-between gap-1.5 rounded bg-slate-950/60 border border-slate-800 px-2.5 py-1.5 text-[11px]">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-slate-400">Framing:</span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] uppercase font-medium ${
+                                    FRAMING_STYLES[run.framing || "not_mentioned"] ||
+                                    FRAMING_STYLES.neutral_mention
+                                  }`}
+                                >
+                                  {FRAMING_SHORT_LABELS[run.framing || "not_mentioned"] ||
+                                    run.framing}
+                                </span>
+                              </div>
+                              {run.framing_rationale && (
+                                <span className="text-[10px] text-slate-400 italic">
+                                  {run.framing_rationale}
+                                </span>
+                              )}
+                            </div>
+
                             {s.id === "ai_overview" && run.queried_text && (
                               <div className="text-[11px] text-slate-400 bg-slate-950/60 px-2.5 py-1.5 rounded border border-slate-800">
                                 SERP Query Tested:{" "}
@@ -825,6 +1164,18 @@ export function PromptMonitorTab({
                             ))}
                           </div>
                         </div>
+                      )}
+
+                      {run && (
+                        <SurfaceFeedbackBox
+                          run={run}
+                          onSaved={() => {
+                            qc.invalidateQueries({ queryKey: ["prompt-detail", selectedPromptId] });
+                            qc.invalidateQueries({ queryKey: ["prompts"] });
+                            qc.invalidateQueries({ queryKey: ["status"] });
+                            qc.invalidateQueries({ queryKey: ["weave-state"] });
+                          }}
+                        />
                       )}
                     </div>
                   );

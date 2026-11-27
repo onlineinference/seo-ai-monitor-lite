@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 from app.config import get_settings, redact_secrets
 from app.db import get_brand_profile, get_conn
 from app.scorer import canonicalize_url, extract_domain, score_surface_response
+from app.weave_ops import execute_surface_judgment
 
 SERPAPI_ENDPOINT = "https://serpapi.com/search.json"
 GOOGLE_SUGGEST_ENDPOINT = "https://suggestqueries.google.com/complete/search"
@@ -412,12 +413,28 @@ async def run_ai_overview_surface(
         if snap["has_ai_overview"]
         else f"_No Google AI Overview triggered for SERP query \"{serp_query}\"._"
     )
-    scored = score_surface_response(
-        raw_markdown=snap["aio_markdown"],
-        citations=snap["aio_citations"],
-        organic_top10=snap["organic_top10"],
-        brand=brand,
-    )
+    if snap["has_ai_overview"]:
+        scored = await execute_surface_judgment(
+            prompt_text=prompt_text,
+            surface="ai_overview",
+            raw_markdown=snap["aio_markdown"],
+            citations=snap["aio_citations"],
+            organic_top10=snap["organic_top10"],
+            brand=brand,
+        )
+    else:
+        scored = {
+            **score_surface_response(
+                raw_markdown="",
+                citations=[],
+                organic_top10=snap["organic_top10"],
+                brand=brand,
+            ),
+            "framing": "not_mentioned",
+            "framing_rationale": "No Google AI Overview triggered on SERP.",
+            "weave_call_id": "",
+            "weave_trace_url": "",
+        }
     _upsert_keyword_signal_from_serp(serp_query, snap, scored, autocomplete=autocomplete)
 
     return {
@@ -434,6 +451,10 @@ async def run_ai_overview_surface(
         "rank_display": scored["rank_display"] if snap["has_ai_overview"] else None,
         "brand_cited": scored["brand_cited"] if snap["has_ai_overview"] else False,
         "brand_organic_position": scored["brand_organic_position"],
+        "framing": scored["framing"],
+        "framing_rationale": scored["framing_rationale"],
+        "weave_call_id": scored["weave_call_id"],
+        "weave_trace_url": scored["weave_trace_url"],
         "citations": scored["citations"],
         "fanout_queries": [],
         "organic_top10": snap["organic_top10"],
@@ -473,7 +494,9 @@ async def run_ai_mode_surface(
     citations = await _unwrap_references(data.get("references") or [])
     latency_ms = int((time.perf_counter() - t0) * 1000)
 
-    scored = score_surface_response(
+    scored = await execute_surface_judgment(
+        prompt_text=prompt_text,
+        surface="ai_mode",
         raw_markdown=markdown,
         citations=citations,
         organic_top10=[],
@@ -494,6 +517,10 @@ async def run_ai_mode_surface(
         "rank_display": scored["rank_display"],
         "brand_cited": scored["brand_cited"],
         "brand_organic_position": None,
+        "framing": scored["framing"],
+        "framing_rationale": scored["framing_rationale"],
+        "weave_call_id": scored["weave_call_id"],
+        "weave_trace_url": scored["weave_trace_url"],
         "citations": scored["citations"],
         "fanout_queries": [],
         "organic_top10": [],
@@ -579,7 +606,9 @@ async def run_chatgpt_surface(
                             }
                         )
 
-    scored = score_surface_response(
+    scored = await execute_surface_judgment(
+        prompt_text=prompt_text,
+        surface="chatgpt",
         raw_markdown=raw_markdown,
         citations=raw_citations,
         organic_top10=[],
@@ -600,6 +629,10 @@ async def run_chatgpt_surface(
         "rank_display": scored["rank_display"],
         "brand_cited": scored["brand_cited"],
         "brand_organic_position": None,
+        "framing": scored["framing"],
+        "framing_rationale": scored["framing_rationale"],
+        "weave_call_id": scored["weave_call_id"],
+        "weave_trace_url": scored["weave_trace_url"],
         "citations": scored["citations"],
         "fanout_queries": fanout_queries,
         "organic_top10": [],
@@ -662,9 +695,10 @@ async def run_and_save_prompt_surfaces(
                     brand_mentioned, brand_rank, explicit_list_rank, mention_order,
                     competitor_mention_count, rank_display, brand_cited, brand_organic_position,
                     citations_json, fanout_queries_json, organic_top10_json,
-                    paa_questions_json, serp_features_json, latency_ms
+                    paa_questions_json, serp_features_json, framing, framing_rationale,
+                    weave_call_id, weave_trace_url, latency_ms
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     prompt_id,
@@ -686,6 +720,10 @@ async def run_and_save_prompt_surfaces(
                     json.dumps(res["organic_top10"]),
                     json.dumps(res["paa_questions"]),
                     json.dumps(res["serp_features"]),
+                    res.get("framing", "not_mentioned"),
+                    res.get("framing_rationale", ""),
+                    res.get("weave_call_id", ""),
+                    res.get("weave_trace_url", ""),
                     res["latency_ms"],
                 ),
             )

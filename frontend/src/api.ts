@@ -36,6 +36,16 @@ export interface ApiStatus {
   openai_configured: boolean;
   serpapi_configured: boolean;
   gsc_api_configured: boolean;
+  weave_configured?: boolean;
+  weave_project?: string;
+  weave_urls?: {
+    project_url?: string;
+    traces_url?: string;
+    evaluations_url?: string;
+  };
+  active_calibration_version?: number;
+  active_calibration_label?: string;
+  annotation_count?: number;
   available_surfaces: string[];
   openai_model: string;
   gsc_row_count: number;
@@ -51,12 +61,20 @@ export interface ScanJobState {
   surfaces?: string[];
   total_prompts?: number;
   completed_prompts?: number;
+  weave_eval?: {
+    weave_eval_url?: string;
+    eval_name?: string;
+    dataset_name?: string;
+    summary?: any;
+    error?: string;
+  } | null;
   errors?: string[];
   started_at?: string;
   finished_at?: string | null;
 }
 
 export interface SurfaceCell {
+  id?: number;
   has_surface_answer: boolean;
   queried_text?: string;
   brand_mentioned: boolean;
@@ -64,6 +82,9 @@ export interface SurfaceCell {
   rank_display: string | null;
   brand_cited: boolean;
   brand_organic_position: number | null;
+  framing?: string;
+  human_verified?: boolean;
+  weave_trace_url?: string;
   citation_count: number;
   fanout_count: number;
   created_at: string;
@@ -145,10 +166,20 @@ export const api = {
     }>("/api/prompts/bulk", { method: "POST", body: JSON.stringify(payload) }),
   deletePrompt: (id: number) => req<any>(`/api/prompts/${id}`, { method: "DELETE" }),
   getPromptDetail: (id: number) => req<any>(`/api/prompts/${id}`),
-  runPrompts: (promptIds?: number[], surfaces?: string[]) =>
+  runPrompts: (
+    promptIds?: number[],
+    surfaces?: string[],
+    logWeaveEval = false,
+    evalTag = ""
+  ) =>
     req<ScanJobState>("/api/prompts/run", {
       method: "POST",
-      body: JSON.stringify({ prompt_ids: promptIds, surfaces }),
+      body: JSON.stringify({
+        prompt_ids: promptIds,
+        surfaces,
+        log_weave_eval: logWeaveEval,
+        eval_tag: evalTag,
+      }),
     }),
   getCurrentJob: () => req<ScanJobState>("/api/jobs/current"),
   runAdhoc: (promptText: string) =>
@@ -197,4 +228,43 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getOpportunities: () => req<{ opportunities: any[] }>("/api/opportunities"),
+
+  getWeaveState: () => req<any>("/api/weave/state"),
+  submitWeaveFeedback: (payload: {
+    target_type: "surface_run" | "bridge_match";
+    prompt_run_id?: number;
+    mention_rank_ok?: boolean | null;
+    citation_bucket_ok?: boolean | null;
+    human_framing?: string | null;
+    domain_override_domain?: string;
+    domain_override_category?: string;
+    source_text?: string;
+    source_kind?: string;
+    matched_gsc_query?: string;
+    matched_top_page?: string;
+    match_method?: string;
+    similarity?: number | null;
+    bridge_verdict?: "same_intent" | "related_but_broad" | "wrong_intent" | null;
+    note?: string;
+  }) =>
+    req<any>("/api/weave/feedback", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  undoWeaveFeedback: (annotationId: number) =>
+    req<any>(`/api/weave/feedback/${annotationId}`, { method: "DELETE" }),
+  runWeaveCalibrate: (forcePromote = false) =>
+    req<any>("/api/weave/calibrate", {
+      method: "POST",
+      body: JSON.stringify({ force_promote: forcePromote }),
+    }),
+  rollbackWeaveVersion: (versionId: number) =>
+    req<any>(`/api/weave/rollback/${versionId}`, { method: "POST" }),
+  backfillWeave: (limit = 36, snapshotBaselineEval = true) =>
+    req<any>("/api/weave/backfill", {
+      method: "POST",
+      body: JSON.stringify({ limit, snapshot_baseline_eval: snapshotBaselineEval }),
+    }),
+  runCanaryEval: () =>
+    req<ScanJobState>("/api/weave/run-canary", { method: "POST" }),
 };

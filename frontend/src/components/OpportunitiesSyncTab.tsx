@@ -5,8 +5,14 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Compass,
+  ExternalLink,
+  History,
   KeyRound,
+  Play,
   RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Sparkles,
   TrendingDown,
   Zap,
 } from "lucide-react";
@@ -27,10 +33,90 @@ export function OpportunitiesSyncTab({
   const [daysWindow, setDaysWindow] = useState<number>(28);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [calResult, setCalResult] = useState<any | null>(null);
 
   const { data: oppsData, isLoading } = useQuery({
     queryKey: ["opportunities"],
     queryFn: api.getOpportunities,
+  });
+
+  const { data: weaveState } = useQuery({
+    queryKey: ["weave-state"],
+    queryFn: api.getWeaveState,
+  });
+
+  const backfillMut = useMutation({
+    mutationFn: () => api.backfillWeave(36, true),
+    onSuccess: (res) => {
+      setSyncError(null);
+      setSyncMessage(
+        `Published ${res.rescored_surface_runs} stored surface runs + ${res.traced_bridge_matches} Search Console bridge candidates to W&B Weave ($0 SERP cost)${
+          res.baseline_cohort_eval?.weave_eval_url
+            ? " and snapshotted the 12-Prompt Canary Baseline Evaluation!"
+            : "."
+        }`
+      );
+      qc.invalidateQueries({ queryKey: ["weave-state"] });
+      qc.invalidateQueries({ queryKey: ["prompts"] });
+      qc.invalidateQueries({ queryKey: ["bridge"] });
+      qc.invalidateQueries({ queryKey: ["status"] });
+    },
+    onError: (err: Error) => setSyncError(err.message),
+  });
+
+  const calibrateMut = useMutation({
+    mutationFn: (forcePromote: boolean) => api.runWeaveCalibrate(forcePromote),
+    onSuccess: (res) => {
+      setSyncError(null);
+      setCalResult(res);
+      const syncedCnt =
+        (res.eval_summary?.weave_synced?.synced_surface || 0) +
+        (res.eval_summary?.weave_synced?.synced_bridge || 0);
+      if (res.regression_blocked) {
+        setSyncMessage(
+          `Calibration evaluated v${res.new_version_id}, but automatic promotion was held by the composite regression gate.`
+        );
+      } else {
+        setSyncMessage(
+          `Promoted ${res.active_calibration?.label || `v${res.new_version_id}`}! Synced ${syncedCnt} Weave UI grade(s) and updated live thresholds & few-shot rubric.`
+        );
+      }
+      qc.invalidateQueries();
+    },
+    onError: (err: Error) => setSyncError(err.message),
+  });
+
+  const rollbackMut = useMutation({
+    mutationFn: (versionId: number) => api.rollbackWeaveVersion(versionId),
+    onSuccess: (res) => {
+      setSyncError(null);
+      setSyncMessage(`Rolled back live scorer & bridge configuration to ${res.label}.`);
+      qc.invalidateQueries();
+    },
+    onError: (err: Error) => setSyncError(err.message),
+  });
+
+  const undoGradeMut = useMutation({
+    mutationFn: (annotationId: number) => api.undoWeaveFeedback(annotationId),
+    onSuccess: () => {
+      setSyncError(null);
+      setSyncMessage("Reverted human grade and purged feedback from W&B Weave.");
+      qc.invalidateQueries();
+    },
+    onError: (err: Error) => setSyncError(err.message),
+  });
+
+  const canaryRunMut = useMutation({
+    mutationFn: () => api.runCanaryEval(),
+    onSuccess: () => {
+      setSyncError(null);
+      setSyncMessage(
+        "Started live 12-Prompt Canary scan with Pre-Run vs Post-Run W&B Weave Evaluation logging!"
+      );
+      qc.invalidateQueries({ queryKey: ["current-job"] });
+      onGoToPrompts();
+    },
+    onError: (err: Error) => setSyncError(err.message),
   });
 
   const apiSyncMut = useMutation({
@@ -157,6 +243,335 @@ export function OpportunitiesSyncTab({
           {syncError}
         </div>
       )}
+
+      {/* W&B Weave Scorer Calibration, Canary Evaluation & Rollback Card */}
+      <div className="rounded-xl border border-amber-500/30 bg-slate-900/75 p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="text-sm font-semibold text-white flex flex-wrap items-center gap-2">
+              <Sparkles className="w-4 h-4 text-amber-400" />
+              <span>W&amp;B Weave Human Rating, Calibration &amp; Rollback Loop</span>
+              {weaveState?.active_calibration && (
+                <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/35 text-[11px] text-amber-200 font-mono">
+                  Active: {weaveState.active_calibration.label}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed max-w-3xl">
+              Grade surface framing, citation buckets, or Search Console bridge matches either inline in Tabs 1–2 or directly inside W&amp;B Weave (`AnnotationSpec` scoped to `judge_surface_answer` &amp; `match_search_bridge`). Calibration tests Candidate `vK+1` against Active `vK` on Golden + Holdout + 12-Prompt Canary slices, blocks regressions automatically, and supports 1-click rollback.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {weaveState?.weave_urls?.traces_url && (
+              <a
+                href={weaveState.weave_urls.traces_url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 text-amber-200"
+              >
+                Weave Traces <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
+            {weaveState?.weave_urls?.evaluations_url && (
+              <a
+                href={weaveState.weave_urls.evaluations_url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 font-medium"
+              >
+                Weave Evaluations <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
+            <span
+              className={`inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-md border ${
+                weaveState?.weave_configured
+                  ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-slate-800 text-slate-300"
+              }`}
+            >
+              {weaveState?.weave_configured
+                ? `Connected (${weaveState.weave_project || "Weave"})`
+                : "Local SQLite Mode (Set WANDB_API_KEY for Cloud Sync)"}
+            </span>
+          </div>
+        </div>
+
+        {/* Active Thresholds & Calibration Snapshot Strip */}
+        {weaveState?.active_calibration && (
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+            <div className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2">
+              <div className="text-[10px] uppercase text-slate-500">Bridge Cosine Min</div>
+              <div className="font-mono font-semibold text-white mt-0.5">
+                {weaveState.active_calibration.min_embedding_score}
+              </div>
+            </div>
+            <div className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2">
+              <div className="text-[10px] uppercase text-slate-500">Token Overlap Min</div>
+              <div className="font-mono font-semibold text-white mt-0.5">
+                {weaveState.active_calibration.min_token_score}
+              </div>
+            </div>
+            <div className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2">
+              <div className="text-[10px] uppercase text-slate-500">Semantic Veto Floor</div>
+              <div className="font-mono font-semibold text-white mt-0.5">
+                {weaveState.active_calibration.embedding_veto_floor}
+              </div>
+            </div>
+            <div className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2">
+              <div className="text-[10px] uppercase text-slate-500">Domain Overrides</div>
+              <div className="font-mono font-semibold text-emerald-300 mt-0.5">
+                {Object.keys(weaveState.active_calibration.domain_overrides || {}).length} active
+              </div>
+            </div>
+            <div className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2">
+              <div className="text-[10px] uppercase text-slate-500">Human Grades</div>
+              <div className="font-mono font-semibold text-amber-300 mt-0.5">
+                {
+                  (weaveState.annotations || []).filter(
+                    (a: any) => a.target_type === "surface_run"
+                  ).length
+                }{" "}
+                surf ·{" "}
+                {
+                  (weaveState.annotations || []).filter(
+                    (a: any) => a.target_type === "bridge_match"
+                  ).length
+                }{" "}
+                bridge
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 3 Action Buttons */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            disabled={!weaveState?.weave_configured || backfillMut.isPending}
+            onClick={() => backfillMut.mutate()}
+            title="Publishes stored Canary surface runs + 25 non-exact bridge matches to Weave and logs the Canary Baseline Evaluation ($0 SerpApi cost)"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-100"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${backfillMut.isPending ? "animate-spin" : ""}`} />
+            {backfillMut.isPending
+              ? "Publishing Stored Traces & Canary Eval..."
+              : "1. Backfill Canary & Sample Traces to Weave ($0 SERP)"}
+          </button>
+
+          <button
+            disabled={calibrateMut.isPending}
+            onClick={() => calibrateMut.mutate(false)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            {calibrateMut.isPending
+              ? "Evaluating Active vs Candidate..."
+              : "2. Sync Ratings & Run Calibration Eval"}
+          </button>
+
+          <button
+            disabled={canaryRunMut.isPending || status.available_surfaces.length === 0}
+            onClick={() => canaryRunMut.mutate()}
+            title={`Runs only the pinned ${(weaveState?.canary_prompt_ids || []).length || 12}-prompt Canary comparison set (~95% cheaper than all ${status.prompt_count} prompts) and logs Pre vs Post Weave Evaluations`}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 disabled:opacity-40 text-indigo-200"
+          >
+            <Play className="w-3.5 h-3.5" />
+            3. Re-Run {(weaveState?.canary_prompt_ids || []).length || 12}-Prompt Canary Live
+          </button>
+        </div>
+
+        {/* Latest Calibration Before-vs-After Summary */}
+        {(calResult || weaveState?.active_calibration?.eval_summary?.compared_against_label) && (() => {
+          const summary = calResult?.eval_summary || weaveState?.active_calibration?.eval_summary || {};
+          const evalUrl = calResult?.weave_eval_url || weaveState?.active_calibration?.weave_eval_url || "";
+          const blocked = Boolean(calResult?.regression_blocked ?? summary.regression_blocked);
+          const labelName =
+            calResult?.active_calibration?.label ||
+            weaveState?.active_calibration?.label ||
+            `v${calResult?.new_version_id ?? 0}`;
+
+          return (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/80 p-3.5 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-amber-200">
+                  Before ({summary.compared_against_label || "Baseline"}) vs After ({labelName})
+                </span>
+                {evalUrl && (
+                  <a
+                    href={evalUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-amber-300 hover:underline font-medium"
+                  >
+                    Compare Side-by-Side in W&amp;B Weave <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                <div className="rounded bg-slate-900/80 border border-slate-800 p-2.5">
+                  <div className="text-[10px] uppercase text-slate-400">Surface Framing Agreement</div>
+                  {summary.rated_surface_count > 0 ? (
+                    <div className="mt-1 font-mono text-slate-200">
+                      {Math.round((summary.surface_framing_agreement_before || 0) * 100)}% &rarr;{" "}
+                      <strong className="text-emerald-300">
+                        {Math.round((summary.surface_framing_agreement_after || 0) * 100)}%
+                      </strong>{" "}
+                      <span className="text-[10px] text-slate-400">
+                        ({summary.rated_surface_count} graded
+                        {summary.holdout_agreement_after !== null && summary.holdout_agreement_after !== undefined
+                          ? ` · Holdout ${Math.round(summary.holdout_agreement_after * 100)}%`
+                          : ""}
+                        )
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="mt-1 text-slate-500">No surface grades yet</div>
+                  )}
+                </div>
+
+                <div className="rounded bg-slate-900/80 border border-slate-800 p-2.5">
+                  <div className="text-[10px] uppercase text-slate-400">GSC Bridge Match F1</div>
+                  {summary.rated_bridge_count > 0 ? (
+                    <div className="mt-1 font-mono text-slate-200">
+                      {(summary.bridge_f1_before ?? 0).toFixed(2)} &rarr;{" "}
+                      <strong className="text-emerald-300">
+                        {(summary.bridge_f1_after ?? 0).toFixed(2)}
+                      </strong>{" "}
+                      <span className="text-[10px] text-slate-400">
+                        ({summary.rated_bridge_count} graded)
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="mt-1 text-slate-500">No bridge grades yet</div>
+                  )}
+                </div>
+
+                <div className="rounded bg-slate-900/80 border border-slate-800 p-2.5">
+                  <div className="text-[10px] uppercase text-slate-400">12-Prompt Canary Flips</div>
+                  <div className="mt-1 font-mono text-slate-200">
+                    {(summary.canary_flips || []).length} surface run(s) flipped across{" "}
+                    {summary.canary_prompt_count ?? 12} Canary prompts
+                  </div>
+                </div>
+              </div>
+
+              {blocked && (
+                <div className="rounded border border-rose-500/40 bg-rose-950/30 p-2.5 flex flex-wrap items-center justify-between gap-2 text-rose-200">
+                  <div className="flex items-center gap-1.5">
+                    <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>
+                      <strong>Regression Gate Held Promotion:</strong> Composite Holdout + Bridge F1 dipped below active baseline.
+                    </span>
+                  </div>
+                  <button
+                    disabled={calibrateMut.isPending}
+                    onClick={() => calibrateMut.mutate(true)}
+                    className="px-2.5 py-1 rounded bg-rose-500/25 hover:bg-rose-500/40 border border-rose-500/40 text-rose-100 text-[11px] font-medium"
+                  >
+                    Force Promote Anyway
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Version Rollback History + Recent Human Grades Undo */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
+          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2 text-xs">
+            <div className="font-semibold text-slate-200 flex items-center gap-1.5">
+              <History className="w-3.5 h-3.5 text-indigo-400" />
+              Calibration Versions &amp; 1-Click Rollback
+            </div>
+            <div className="divide-y divide-slate-800/70 max-h-44 overflow-y-auto pr-1">
+              {(weaveState?.versions || []).map((v: any) => (
+                <div key={v.version_id} className="py-1.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono font-medium text-slate-100">
+                        {v.label}
+                      </span>
+                      {v.is_active && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">
+                          Active
+                        </span>
+                      )}
+                      {v.regression_blocked && !v.is_active && (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px]">
+                          Blocked
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[10px] text-slate-500 font-mono">
+                      emb &ge; {v.min_embedding_score} · tok &ge; {v.min_token_score} ·{" "}
+                      {Object.keys(v.domain_overrides || {}).length} dom ·{" "}
+                      {(v.framing_few_shots || []).length} shots
+                    </div>
+                  </div>
+                  {!v.is_active && (
+                    <button
+                      disabled={rollbackMut.isPending}
+                      onClick={() => rollbackMut.mutate(v.version_id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-amber-200 text-[11px] shrink-0"
+                    >
+                      <RotateCcw className="w-3 h-3" /> Rollback
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2 text-xs">
+            <div className="font-semibold text-slate-200 flex items-center justify-between">
+              <span>Recent Human Grades (1-Click Undo + Weave Purge)</span>
+              <span className="text-[10px] text-slate-500 font-normal">
+                {(weaveState?.annotations || []).length} shown
+              </span>
+            </div>
+            {!(weaveState?.annotations || []).length ? (
+              <p className="text-[11px] text-slate-500">
+                No grades recorded yet. Open any prompt in Tab 1 or expand a GSC bridge match in Tab 2 to grade results!
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-800/70 max-h-44 overflow-y-auto pr-1">
+                {(weaveState?.annotations || []).map((ann: any) => (
+                  <div key={ann.id} className="py-1.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0 text-[11px]">
+                      <div className="text-slate-200 truncate">
+                        {ann.target_type === "surface_run" ? (
+                          <>
+                            <span className="text-amber-300 font-mono">[run #{ann.prompt_run_id}]</span>{" "}
+                            Framing &rarr; <strong>{ann.human_framing || "graded"}</strong>
+                          </>
+                        ) : (
+                          <>
+                            <span className="text-sky-300 font-mono">[bridge]</span>{" "}
+                            &ldquo;{ann.source_text}&rdquo; &rarr; &ldquo;{ann.candidate_query}&rdquo; (
+                            <strong>{ann.bridge_verdict}</strong>)
+                          </>
+                        )}
+                      </div>
+                      {ann.note && (
+                        <div className="text-[10px] text-slate-500 truncate">{ann.note}</div>
+                      )}
+                    </div>
+                    <button
+                      disabled={undoGradeMut.isPending}
+                      onClick={() => undoGradeMut.mutate(ann.id)}
+                      title="Delete grade from SQLite and purge feedback from W&B Weave"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-rose-950 text-slate-300 hover:text-rose-200 text-[10px] shrink-0"
+                    >
+                      <RotateCcw className="w-2.5 h-2.5" /> Undo
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
 
       {/* Prioritized SEO <-> AI Opportunities */}
       <div className="space-y-3">
