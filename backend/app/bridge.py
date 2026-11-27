@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import re
+from collections import Counter
 from typing import Any
 
 import numpy as np
@@ -58,6 +59,35 @@ _PAIR_MAP_CACHE: tuple[
 ] | None = None
 _GSC_QUERY_CACHE: tuple[tuple[Any, ...], list[dict[str, Any]]] | None = None
 _GSC_PAGE_CACHE: tuple[tuple[Any, ...], list[dict[str, Any]]] | None = None
+_BRIDGE_FULL_CACHE: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+
+
+def _full_bridge_stamp() -> tuple[Any, ...]:
+    g_stamp = _gsc_data_stamp()
+    cal = get_active_calibration()
+    with get_conn() as conn:
+        p_row = conn.execute("SELECT COUNT(*) AS c, MAX(id) AS m FROM prompts").fetchone()
+        r_row = conn.execute("SELECT COUNT(*) AS c, MAX(id) AS m FROM prompt_runs").fetchone()
+        a_row = conn.execute(
+            "SELECT COUNT(*) AS c, MAX(updated_at) AS m FROM human_annotations"
+        ).fetchone()
+        t_row = conn.execute("SELECT COUNT(*) AS c FROM bridge_match_traces").fetchone()
+        b_row = conn.execute("SELECT updated_at FROM brand_profile WHERE id = 1").fetchone()
+    return (
+        g_stamp,
+        int(p_row["c"] or 0),
+        int(p_row["m"] or 0),
+        int(r_row["c"] or 0),
+        int(r_row["m"] or 0),
+        int(a_row["c"] or 0),
+        str(a_row["m"] or ""),
+        int(t_row["c"] or 0),
+        int(cal["version_id"]),
+        float(cal["min_embedding_score"]),
+        float(cal["min_token_score"]),
+        float(cal["embedding_veto_floor"]),
+        str(b_row["updated_at"] if b_row else ""),
+    )
 
 
 def _gsc_data_stamp() -> tuple[Any, ...]:
@@ -441,6 +471,7 @@ class _GscMatchIndex:
         self.vec_map = vec_map or {}
         self.exact_map: dict[str, dict[str, Any]] = {}
         self.tokens_by_idx: list[set[str]] = []
+        self.token_lens: list[int] = []
         self.inv_tokens: dict[str, list[int]] = {}
 
         emb_rows: list[np.ndarray] = []
@@ -453,6 +484,7 @@ class _GscMatchIndex:
                 self.exact_map[gnorm] = g
             toks = _content_tokens(gnorm)
             self.tokens_by_idx.append(toks)
+            self.token_lens.append(len(toks))
             for tok in toks:
                 self.inv_tokens.setdefault(tok, []).append(idx)
 
@@ -473,9 +505,12 @@ class _GscMatchIndex:
         self.default_min_emb = float(cal.get("min_embedding_score", 0.78))
         self.default_veto_floor = float(cal.get("embedding_veto_floor", 0.70))
         _, bridge_anns = load_annotations_lookup()
-        self.suppressed_keys = {
-            k for k, ann in bridge_anns.items() if ann.get("bridge_verdict") == "wrong_intent"
-        }
+        self.suppressed_by_src: dict[str, set[str]] = {}
+        for k, ann in bridge_anns.items():
+            if ann.get("bridge_verdict") == "wrong_intent" and k.startswith("bridge:") and "::" in k:
+                s_part, c_part = k[7:].split("::", 1)
+                self.suppressed_by_src.setdefault(s_part, set()).add(c_part)
+        self._memo: dict[tuple[str, float, float, float], dict[str, Any] | None] = {}
 
     def match(
         self,
@@ -492,31 +527,50 @@ class _GscMatchIndex:
         eff_emb = self.default_min_emb if min_embedding_score is None else min_embedding_score
         eff_veto = self.default_veto_floor if embedding_veto_floor is None else embedding_veto_floor
 
+        memo_key = (norm, eff_tok, eff_emb, eff_veto)
+        if memo_key in self._memo:
+            return self._memo[memo_key]
+
+        blocked_cands = self.suppressed_by_src.get(norm)
         exact = self.exact_map.get(norm)
         if exact is not None:
-            if make_bridge_target_key(norm, exact["normalized_query"]) not in self.suppressed_keys:
-                return {**exact, "similarity": 1.0, "match_method": "exact"}
+            if not blocked_cands or exact["normalized_query"] not in blocked_cands:
+                res = {**exact, "similarity": 1.0, "match_method": "exact"}
+                self._memo[memo_key] = res
+                return res
 
         best_idx: int | None = None
         best_score = 0.0
         best_method = "token"
         t_vec = self.vec_map.get(norm)
 
-        # 1. Inverted token overlap over candidate GSC queries sharing >= 1 content token
+        # 1. Fast integer-counted inverted token overlap over candidate GSC queries
         t_toks = _content_tokens(norm)
-        cand_indices: set[int] = set()
-        for tok in t_toks:
-            for q_idx in self.inv_tokens.get(tok, ()):
-                cand_indices.add(q_idx)
+        len_a = len(t_toks)
+        if len_a > 0:
+            overlap: Counter[int] = Counter()
+            for tok in t_toks:
+                idxs = self.inv_tokens.get(tok)
+                if idxs:
+                    overlap.update(idxs)
 
-        for q_idx in cand_indices:
-            cand_norm = self.gsc_queries[q_idx]["normalized_query"]
-            if make_bridge_target_key(norm, cand_norm) in self.suppressed_keys:
-                continue
-            tok_sim = _token_similarity_sets(t_toks, self.tokens_by_idx[q_idx])
-            if tok_sim >= eff_tok and tok_sim > best_score:
-                # If both strings have semantic embeddings, veto noisy lexical overlaps
-                # (e.g. "kayak paddleboard rentals" vs "outer banks rentals" house rentals)
+            for q_idx, inter in overlap.items():
+                len_b = self.token_lens[q_idx]
+                if len_b == 0:
+                    continue
+                min_len = len_a if len_a < len_b else len_b
+                # Fast upper-bound prune before float division
+                if 0.45 * (inter / min_len) + 0.55 * (inter / (len_a + len_b - inter)) < eff_tok:
+                    continue
+                tok_sim = round(
+                    0.55 * (inter / (len_a + len_b - inter)) + 0.45 * (inter / min_len),
+                    4,
+                )
+                if tok_sim <= best_score:
+                    continue
+                cand_norm = self.gsc_queries[q_idx]["normalized_query"]
+                if blocked_cands and cand_norm in blocked_cands:
+                    continue
                 if t_vec is not None:
                     g_vec = self.vec_map.get(cand_norm)
                     if (
@@ -543,7 +597,7 @@ class _GscMatchIndex:
                     break
                 cand_q_idx = self.emb_query_indices[int(pos_i)]
                 cand_norm = self.gsc_queries[cand_q_idx]["normalized_query"]
-                if make_bridge_target_key(norm, cand_norm) in self.suppressed_keys:
+                if blocked_cands and cand_norm in blocked_cands:
                     continue
                 best_score = round(max_cos, 4)
                 best_idx = cand_q_idx
@@ -551,11 +605,14 @@ class _GscMatchIndex:
                 break
 
         if best_idx is not None:
-            return {
+            res = {
                 **self.gsc_queries[best_idx],
                 "similarity": round(best_score, 3),
                 "match_method": best_method,
             }
+            self._memo[memo_key] = res
+            return res
+        self._memo[memo_key] = None
         return None
 
 
@@ -826,6 +883,12 @@ def get_prompt_detail(prompt_id: int) -> dict[str, Any]:
 
 
 def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
+    global _BRIDGE_FULL_CACHE
+    needle_check = (search or "").strip().lower()
+    b_stamp = _full_bridge_stamp() if not needle_check else None
+    if b_stamp is not None and _BRIDGE_FULL_CACHE is not None and _BRIDGE_FULL_CACHE[0] == b_stamp:
+        return _BRIDGE_FULL_CACHE[1]
+
     data_mode = get_gsc_data_mode()
     pages_by_query, queries_by_page = _load_query_page_pair_maps()
     gsc_queries = _load_aggregated_gsc_queries(pages_by_query)
@@ -1187,7 +1250,7 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
         and (not needle or needle in meta["prompt_text"].lower())
     ]
 
-    return {
+    result = {
         "data_mode": data_mode,
         "queries": enriched_queries,
         "pages": pages,
@@ -1195,6 +1258,9 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
         "unmapped_prompts": unmapped_prompts,
         "fanout_matches": fanout_matches,
     }
+    if b_stamp is not None:
+        _BRIDGE_FULL_CACHE = (b_stamp, result)
+    return result
 
 
 def get_keyword_bridge(
