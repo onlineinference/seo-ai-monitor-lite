@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -450,11 +451,12 @@ def ensure_bridge_trace_logged(
     token_similarity: float,
     embedding_cosine: float | None,
     cal: dict[str, Any] | None = None,
+    force_trace: bool = False,
 ) -> tuple[str, str]:
-    """Logs a unique non-exact bridge match to Weave once per calibration version and caches its call ID."""
+    """Logs a unique bridge match to Weave once per calibration version and caches its call ID."""
     src_norm = source_text.strip().lower()
     q_norm = candidate_gsc_query.strip().lower()
-    if not src_norm or not q_norm or src_norm == q_norm:
+    if not src_norm or not q_norm or (src_norm == q_norm and not force_trace):
         return "", ""
 
     active_cal = cal or get_active_calibration()
@@ -542,6 +544,8 @@ def _push_feedback_to_weave_call(
 
     new_ids: list[str] = []
     try:
+        if hasattr(client, "flush"):
+            client.flush()
         call = client.get_call(weave_call_id)
         for old_fid in prior_feedback_ids:
             if old_fid:
@@ -670,7 +674,8 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                     clean_dom_ov[dk] = str(d_cat)
 
         prior_fids = jloads(existing["weave_feedback_ids_json"], []) if existing else []
-        new_fids = _push_feedback_to_weave_call(
+        new_fids = await asyncio.to_thread(
+            _push_feedback_to_weave_call,
             weave_call_id,
             prior_fids,
             [
@@ -724,7 +729,9 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
         if clean_dom_ov:
             _refresh_stored_citation_categories({**(cal.get("domain_overrides") or {}), **clean_dom_ov})
 
-        return get_annotation_by_key(f"run:{run_id}") or {}
+        out_surf = get_annotation_by_key(f"run:{run_id}") or {}
+        out_surf["weave_trace_url"] = weave_trace_url
+        return out_surf
 
     if target_type == "bridge_match":
         source_text = str(payload.get("source_text") or "").strip()
@@ -746,7 +753,8 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
 
         tok_sim = _token_similarity(source_text, candidate_query)
         emb_cos = compute_pair_embedding_cosine(source_text, candidate_query)
-        weave_call_id, _ = ensure_bridge_trace_logged(
+        weave_call_id, weave_trace_url = await asyncio.to_thread(
+            ensure_bridge_trace_logged,
             source_text=source_text,
             source_kind=str(payload.get("source_kind") or "fanout"),
             candidate_gsc_query=candidate_query,
@@ -756,10 +764,12 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
             token_similarity=tok_sim,
             embedding_cosine=emb_cos,
             cal=cal,
+            force_trace=True,
         )
 
         prior_fids = jloads(existing["weave_feedback_ids_json"], []) if existing else []
-        new_fids = _push_feedback_to_weave_call(
+        new_fids = await asyncio.to_thread(
+            _push_feedback_to_weave_call,
             weave_call_id,
             prior_fids,
             [
@@ -795,7 +805,9 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                     note,
                 ),
             )
-        return get_annotation_by_key(tkey) or {}
+        out_bridge = get_annotation_by_key(tkey) or {}
+        out_bridge["weave_trace_url"] = weave_trace_url
+        return out_bridge
 
     raise ValueError(f"Unsupported target_type: {target_type}")
 

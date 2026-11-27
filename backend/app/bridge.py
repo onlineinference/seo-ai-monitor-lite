@@ -51,9 +51,45 @@ def _token_similarity(a: str, b: str) -> float:
     return _token_similarity_sets(_content_tokens(a), _content_tokens(b))
 
 
+_EMBED_CACHE: tuple[tuple[Any, ...], dict[str, np.ndarray]] | None = None
+_PAIR_MAP_CACHE: tuple[
+    tuple[Any, ...],
+    tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]],
+] | None = None
+_GSC_QUERY_CACHE: tuple[tuple[Any, ...], list[dict[str, Any]]] | None = None
+_GSC_PAGE_CACHE: tuple[tuple[Any, ...], list[dict[str, Any]]] | None = None
+
+
+def _gsc_data_stamp() -> tuple[Any, ...]:
+    db_file = str(get_settings().resolved_sqlite_path())
+    with get_conn() as conn:
+        g_row = conn.execute(
+            "SELECT COUNT(*) AS c, MAX(rowid) AS m, COALESCE(SUM(impressions), 0) AS si FROM gsc_rows"
+        ).fetchone()
+        ks_row = conn.execute(
+            "SELECT COUNT(*) AS c, MAX(updated_at) AS m FROM keyword_signals"
+        ).fetchone()
+    return (
+        db_file,
+        int(g_row["c"] or 0),
+        int(g_row["m"] or 0),
+        int(g_row["si"] or 0),
+        int(ks_row["c"] or 0),
+        str(ks_row["m"] or ""),
+    )
+
+
 def _load_embedding_vectors() -> dict[str, np.ndarray]:
     """Loads cached unit-normalized float32 vectors from text_embeddings in <2ms."""
+    global _EMBED_CACHE
+    db_file = str(get_settings().resolved_sqlite_path())
     with get_conn() as conn:
+        st_row = conn.execute(
+            "SELECT COUNT(*) AS c, MAX(updated_at) AS m FROM text_embeddings"
+        ).fetchone()
+        stamp = (db_file, int(st_row["c"] or 0), str(st_row["m"] or ""))
+        if _EMBED_CACHE is not None and _EMBED_CACHE[0] == stamp:
+            return _EMBED_CACHE[1]
         rows = conn.execute("SELECT normalized_text, vector_blob FROM text_embeddings").fetchall()
     out: dict[str, np.ndarray] = {}
     for r in rows:
@@ -63,6 +99,7 @@ def _load_embedding_vectors() -> dict[str, np.ndarray]:
             norm = float(np.linalg.norm(arr))
             if norm > 0:
                 out[str(r["normalized_text"])] = arr / norm
+    _EMBED_CACHE = (stamp, out)
     return out
 
 
@@ -172,6 +209,11 @@ def _load_query_page_pair_maps() -> tuple[
     dict[str, list[dict[str, Any]]],
 ]:
     """Single-pass aggregation of (normalized_query, canonical_url) pairs across gsc_rows."""
+    global _PAIR_MAP_CACHE
+    stamp = _gsc_data_stamp()
+    if _PAIR_MAP_CACHE is not None and _PAIR_MAP_CACHE[0] == stamp:
+        return _PAIR_MAP_CACHE[1]
+
     with get_conn() as conn:
         pair_rows = conn.execute(
             """
@@ -221,12 +263,18 @@ def _load_query_page_pair_maps() -> tuple[
             }
         )
 
+    _PAIR_MAP_CACHE = (stamp, (pages_by_query, queries_by_page))
     return pages_by_query, queries_by_page
 
 
 def _load_aggregated_gsc_queries(
     pages_by_query: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
+    global _GSC_QUERY_CACHE
+    stamp = _gsc_data_stamp()
+    if _GSC_QUERY_CACHE is not None and _GSC_QUERY_CACHE[0] == stamp:
+        return _GSC_QUERY_CACHE[1]
+
     if pages_by_query is None:
         pages_by_query, _ = _load_query_page_pair_maps()
 
@@ -330,6 +378,54 @@ def _load_aggregated_gsc_queries(
                 "serp_features": jloads(r["serp_features_json"], []),
             }
         )
+    _GSC_QUERY_CACHE = (stamp, out)
+    return out
+
+
+def _load_aggregated_gsc_pages() -> list[dict[str, Any]]:
+    global _GSC_PAGE_CACHE
+    stamp = _gsc_data_stamp()
+    if _GSC_PAGE_CACHE is not None and _GSC_PAGE_CACHE[0] == stamp:
+        return _GSC_PAGE_CACHE[1]
+
+    with get_conn() as conn:
+        distinct_dates = [
+            str(r["date"])
+            for r in conn.execute("SELECT DISTINCT date FROM gsc_rows ORDER BY date ASC").fetchall()
+        ]
+        mid_date = (
+            distinct_dates[len(distinct_dates) // 2 - 1]
+            if len(distinct_dates) >= 2
+            else ""
+        )
+        rows = conn.execute(
+            """
+            SELECT
+                canonical_url,
+                SUM(clicks) AS clicks,
+                SUM(impressions) AS impressions,
+                COALESCE(
+                    SUM(position * impressions) / NULLIF(SUM(impressions), 0),
+                    AVG(position)
+                ) AS avg_position,
+                SUM(CASE WHEN ? != '' AND date <= ? THEN clicks ELSE 0 END) AS prev_clicks,
+                SUM(CASE WHEN ? != '' AND date <= ? THEN impressions ELSE 0 END) AS prev_imps,
+                SUM(CASE WHEN ? != '' AND date > ? THEN clicks ELSE 0 END) AS curr_clicks,
+                SUM(CASE WHEN ? != '' AND date > ? THEN impressions ELSE 0 END) AS curr_imps
+            FROM gsc_rows
+            WHERE canonical_url != ''
+            GROUP BY canonical_url
+            ORDER BY impressions DESC
+            """,
+            (
+                mid_date, mid_date,
+                mid_date, mid_date,
+                mid_date, mid_date,
+                mid_date, mid_date,
+            ),
+        ).fetchall()
+    out = [dict(r) for r in rows]
+    _GSC_PAGE_CACHE = (stamp, out)
     return out
 
 
@@ -746,43 +842,9 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
         if p and len(p.strip()) >= 3
     ]
 
+    page_rows = _load_aggregated_gsc_pages()
     with get_conn() as conn:
-        distinct_dates = [
-            str(r["date"])
-            for r in conn.execute("SELECT DISTINCT date FROM gsc_rows ORDER BY date ASC").fetchall()
-        ]
-        mid_date = (
-            distinct_dates[len(distinct_dates) // 2 - 1]
-            if len(distinct_dates) >= 2
-            else ""
-        )
         prompt_rows = conn.execute("SELECT * FROM prompts ORDER BY id DESC").fetchall()
-        page_rows = conn.execute(
-            """
-            SELECT
-                canonical_url,
-                SUM(clicks) AS clicks,
-                SUM(impressions) AS impressions,
-                COALESCE(
-                    SUM(position * impressions) / NULLIF(SUM(impressions), 0),
-                    AVG(position)
-                ) AS avg_position,
-                SUM(CASE WHEN ? != '' AND date <= ? THEN clicks ELSE 0 END) AS prev_clicks,
-                SUM(CASE WHEN ? != '' AND date <= ? THEN impressions ELSE 0 END) AS prev_imps,
-                SUM(CASE WHEN ? != '' AND date > ? THEN clicks ELSE 0 END) AS curr_clicks,
-                SUM(CASE WHEN ? != '' AND date > ? THEN impressions ELSE 0 END) AS curr_imps
-            FROM gsc_rows
-            WHERE canonical_url != ''
-            GROUP BY canonical_url
-            ORDER BY impressions DESC
-            """,
-            (
-                mid_date, mid_date,
-                mid_date, mid_date,
-                mid_date, mid_date,
-                mid_date, mid_date,
-            ),
-        ).fetchall()
 
     prompt_meta_by_id: dict[int, dict[str, Any]] = {}
     prompts_by_gsc: dict[str, list[dict[str, Any]]] = {}

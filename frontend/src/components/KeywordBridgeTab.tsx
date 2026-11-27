@@ -1,7 +1,8 @@
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpRight,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Compass,
@@ -9,12 +10,14 @@ import {
   FileText,
   Info,
   List,
+  Loader2,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
   Wand2,
+  X,
 } from "lucide-react";
 import { api, ApiStatus } from "../api";
 
@@ -28,6 +31,7 @@ function BridgeMatchRater({
   weaveTraceUrl,
   humanAnnotation,
   onChanged,
+  onHiddenToast,
 }: {
   sourceText: string;
   sourceKind: "prompt" | "fanout";
@@ -38,12 +42,29 @@ function BridgeMatchRater({
   weaveTraceUrl?: string;
   humanAnnotation?: any;
   onChanged: () => void;
+  onHiddenToast?: (info: { annotationId: number; sourceText: string; query: string }) => void;
 }) {
-  const verdict = humanAnnotation?.bridge_verdict as string | undefined;
+  const [localVerdict, setLocalVerdict] = useState<string | undefined>(
+    humanAnnotation?.bridge_verdict
+  );
+  const [localAnnId, setLocalAnnId] = useState<number | undefined>(humanAnnotation?.id);
+  const [localTraceUrl, setLocalTraceUrl] = useState<string>(weaveTraceUrl || "");
+  const [flash, setFlash] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLocalVerdict(humanAnnotation?.bridge_verdict);
+    setLocalAnnId(humanAnnotation?.id);
+  }, [humanAnnotation?.id, humanAnnotation?.bridge_verdict]);
+
+  useEffect(() => {
+    if (weaveTraceUrl) setLocalTraceUrl(weaveTraceUrl);
+  }, [weaveTraceUrl]);
 
   const rateMut = useMutation({
-    mutationFn: (v: "same_intent" | "related_but_broad" | "wrong_intent") =>
-      api.submitWeaveFeedback({
+    mutationFn: (v: "same_intent" | "related_but_broad" | "wrong_intent") => {
+      setLocalVerdict(v);
+      setFlash(v === "wrong_intent" ? "Hiding & syncing..." : "Syncing...");
+      return api.submitWeaveFeedback({
         target_type: "bridge_match",
         source_text: sourceText,
         source_kind: sourceKind,
@@ -52,13 +73,42 @@ function BridgeMatchRater({
         match_method: matchMethod || "",
         similarity: similarity ?? null,
         bridge_verdict: v,
-      }),
-    onSuccess: () => onChanged(),
+      });
+    },
+    onSuccess: (res, v) => {
+      if (res?.id) setLocalAnnId(res.id);
+      if (res?.weave_trace_url) setLocalTraceUrl(res.weave_trace_url);
+      if (v === "wrong_intent" && res?.id && onHiddenToast) {
+        onHiddenToast({
+          annotationId: res.id,
+          sourceText,
+          query: matchedGscQuery,
+        });
+      }
+      setFlash("Synced to Weave");
+      setTimeout(() => setFlash(null), 2200);
+      onChanged();
+    },
+    onError: () => {
+      setLocalVerdict(humanAnnotation?.bridge_verdict);
+      setFlash("Failed — retry");
+      setTimeout(() => setFlash(null), 2500);
+    },
   });
 
   const undoMut = useMutation({
-    mutationFn: () => api.undoWeaveFeedback(humanAnnotation.id),
-    onSuccess: () => onChanged(),
+    mutationFn: () => {
+      const idToUndo = localAnnId ?? humanAnnotation?.id;
+      setLocalVerdict(undefined);
+      setLocalAnnId(undefined);
+      setFlash("Reverting...");
+      return api.undoWeaveFeedback(idToUndo);
+    },
+    onSuccess: () => {
+      setFlash("Reverted");
+      setTimeout(() => setFlash(null), 1800);
+      onChanged();
+    },
   });
 
   return (
@@ -71,13 +121,13 @@ function BridgeMatchRater({
           ["wrong_intent", "Wrong Intent (Hide)", "rose"],
         ] as const
       ).map(([val, label, color]) => {
-        const active = verdict === val;
+        const active = localVerdict === val;
         const activeCls =
           color === "emerald"
-            ? "bg-emerald-500/25 border-emerald-500/40 text-emerald-200 font-medium"
+            ? "bg-emerald-500/25 border-emerald-500/50 text-emerald-200 font-semibold"
             : color === "sky"
-            ? "bg-sky-500/25 border-sky-500/40 text-sky-200 font-medium"
-            : "bg-rose-500/25 border-rose-500/40 text-rose-200 font-medium";
+            ? "bg-sky-500/25 border-sky-500/50 text-sky-200 font-semibold"
+            : "bg-rose-500/25 border-rose-500/50 text-rose-200 font-semibold";
         return (
           <button
             key={val}
@@ -87,17 +137,17 @@ function BridgeMatchRater({
               e.stopPropagation();
               rateMut.mutate(val);
             }}
-            className={`px-1.5 py-0.5 rounded border transition-colors ${
+            className={`px-1.5 py-0.5 rounded border transition-colors cursor-pointer ${
               active
                 ? activeCls
-                : "border-slate-800 bg-slate-950/70 hover:bg-slate-800 text-slate-400"
+                : "border-slate-700/80 bg-slate-950/80 hover:bg-slate-800 hover:text-slate-200 text-slate-400"
             }`}
           >
-            {label}
+            {active ? `✓ ${label}` : label}
           </button>
         );
       })}
-      {humanAnnotation && (
+      {(localAnnId || humanAnnotation) && (
         <button
           type="button"
           disabled={undoMut.isPending}
@@ -106,14 +156,24 @@ function BridgeMatchRater({
             undoMut.mutate();
           }}
           title="Undo grade & purge from Weave"
-          className="p-0.5 rounded bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-300"
+          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-rose-950 text-slate-300 hover:text-rose-200 cursor-pointer"
         >
-          <RotateCcw className="w-2.5 h-2.5" />
+          <RotateCcw className="w-2.5 h-2.5" /> Undo
         </button>
       )}
-      {weaveTraceUrl && (
+      {flash && (
+        <span className="inline-flex items-center gap-1 text-emerald-300 ml-0.5">
+          {rateMut.isPending || undoMut.isPending ? (
+            <Loader2 className="w-2.5 h-2.5 animate-spin text-amber-300" />
+          ) : (
+            <CheckCircle2 className="w-2.5 h-2.5" />
+          )}
+          {flash}
+        </span>
+      )}
+      {localTraceUrl && (
         <a
-          href={weaveTraceUrl}
+          href={localTraceUrl}
           target="_blank"
           rel="noreferrer"
           onClick={(e) => e.stopPropagation()}
@@ -196,6 +256,22 @@ export function KeywordBridgeTab({
   const [expandedSubQuery, setExpandedSubQuery] = useState<string | null>(null);
   const [expandedQuery, setExpandedQuery] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [hiddenToast, setHiddenToast] = useState<{
+    annotationId: number;
+    sourceText: string;
+    query: string;
+  } | null>(null);
+
+  const undoHiddenMut = useMutation({
+    mutationFn: (annotationId: number) => api.undoWeaveFeedback(annotationId),
+    onSuccess: () => {
+      setHiddenToast(null);
+      qc.invalidateQueries({ queryKey: ["bridge"] });
+      qc.invalidateQueries({ queryKey: ["prompts"] });
+      qc.invalidateQueries({ queryKey: ["status"] });
+      qc.invalidateQueries({ queryKey: ["weave-state"] });
+    },
+  });
 
   const { data, isLoading } = useQuery({
     queryKey: ["bridge", search, onlyConnectedQueries],
@@ -418,6 +494,30 @@ export function KeywordBridgeTab({
       {notice && (
         <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300">
           {notice}
+        </div>
+      )}
+
+      {hiddenToast && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Hidden wrong-intent match: <strong className="text-white">&ldquo;{hiddenToast.sourceText}&rdquo;</strong>{" "}
+            &rarr; <strong className="text-white">&ldquo;{hiddenToast.query}&rdquo;</strong> (logged to W&amp;B Weave)
+          </span>
+          <div className="inline-flex items-center gap-2">
+            <button
+              disabled={undoHiddenMut.isPending}
+              onClick={() => undoHiddenMut.mutate(hiddenToast.annotationId)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/25 hover:bg-amber-500/40 border border-amber-500/40 text-amber-100 font-medium cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" /> Undo Hide
+            </button>
+            <button
+              onClick={() => setHiddenToast(null)}
+              className="p-1 text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -897,6 +997,7 @@ export function KeywordBridgeTab({
                                                                 qc.invalidateQueries({ queryKey: ["status"] });
                                                                 qc.invalidateQueries({ queryKey: ["weave-state"] });
                                                               }}
+                                                              onHiddenToast={setHiddenToast}
                                                             />
                                                           </div>
                                                         ))
@@ -911,8 +1012,8 @@ export function KeywordBridgeTab({
                                                         <p className="text-slate-500">No fan-out sub-queries matched this query.</p>
                                                       ) : (
                                                         <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
-                                                          {qFanouts.map((fd: any, fi: number) => (
-                                                            <div key={fi} className="py-1 border-b border-slate-800/60 last:border-0 space-y-0.5">
+                                                          {qFanouts.map((fd: any) => (
+                                                            <div key={`${fd.prompt_id}:${fd.fanout_query}`} className="py-1 border-b border-slate-800/60 last:border-0 space-y-0.5">
                                                               <div className="flex items-center justify-between gap-2">
                                                                 <span className="font-mono text-indigo-200">
                                                                   &ldquo;{fd.fanout_query}&rdquo;
@@ -944,6 +1045,7 @@ export function KeywordBridgeTab({
                                                                   qc.invalidateQueries({ queryKey: ["status"] });
                                                                   qc.invalidateQueries({ queryKey: ["weave-state"] });
                                                                 }}
+                                                                onHiddenToast={setHiddenToast}
                                                               />
                                                             </div>
                                                           ))}
@@ -1046,8 +1148,8 @@ export function KeywordBridgeTab({
                                       </p>
                                     ) : (
                                       <div className="divide-y divide-slate-800/80 max-h-80 overflow-y-auto pr-1">
-                                        {pageFanouts.map((fd: any, idx: number) => (
-                                          <div key={idx} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
+                                        {pageFanouts.map((fd: any) => (
+                                          <div key={`${fd.prompt_id}:${fd.fanout_query}`} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
                                             <div className="flex items-start justify-between gap-2">
                                               <span className="font-mono text-indigo-200 leading-snug">
                                                 &ldquo;{fd.fanout_query}&rdquo;
@@ -1083,6 +1185,7 @@ export function KeywordBridgeTab({
                                                   qc.invalidateQueries({ queryKey: ["status"] });
                                                   qc.invalidateQueries({ queryKey: ["weave-state"] });
                                                 }}
+                                                onHiddenToast={setHiddenToast}
                                               />
                                             )}
                                           </div>
@@ -1281,6 +1384,7 @@ export function KeywordBridgeTab({
                                         qc.invalidateQueries({ queryKey: ["status"] });
                                         qc.invalidateQueries({ queryKey: ["weave-state"] });
                                       }}
+                                      onHiddenToast={setHiddenToast}
                                     />
                                   </div>
                                 ))
@@ -1293,8 +1397,8 @@ export function KeywordBridgeTab({
                               {fanoutDetails.length === 0 ? (
                                 <p className="text-slate-500 text-[11px]">No fan-out hits.</p>
                               ) : (
-                                fanoutDetails.map((fd: any, i: number) => (
-                                  <div key={i} className="py-1.5 space-y-0.5">
+                                fanoutDetails.map((fd: any) => (
+                                  <div key={`${fd.prompt_id}:${fd.fanout_query}`} className="py-1.5 space-y-0.5">
                                     <div className="font-mono text-indigo-200">&ldquo;{fd.fanout_query}&rdquo;</div>
                                     <div className="flex items-center justify-between text-[11px] text-slate-400">
                                       <span className="truncate">From: {fd.prompt_text}</span>
@@ -1319,6 +1423,7 @@ export function KeywordBridgeTab({
                                         qc.invalidateQueries({ queryKey: ["status"] });
                                         qc.invalidateQueries({ queryKey: ["weave-state"] });
                                       }}
+                                      onHiddenToast={setHiddenToast}
                                     />
                                   </div>
                                 ))
