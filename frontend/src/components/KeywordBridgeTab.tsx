@@ -18,6 +18,7 @@ import { api, ApiStatus } from "../api";
 
 type ViewMode = "pages" | "queries" | "unmapped";
 type PageSort = "impressions" | "prompts" | "gaps" | "ctr_drop";
+type PageSection = "all" | "prompts" | "fanouts" | "queries";
 
 function formatUrlParts(url: string): { host: string; path: string } {
   try {
@@ -81,6 +82,8 @@ export function KeywordBridgeTab({
   const [showAllQueriesForPage, setShowAllQueriesForPage] = useState<Record<string, boolean>>({});
   const [onlyConnectedQueries, setOnlyConnectedQueries] = useState(true);
   const [expandedPage, setExpandedPage] = useState<string | null>(null);
+  const [pageSection, setPageSection] = useState<PageSection>("all");
+  const [expandedSubQuery, setExpandedSubQuery] = useState<string | null>(null);
   const [expandedQuery, setExpandedQuery] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -361,7 +364,14 @@ export function KeywordBridgeTab({
                   return (
                     <Fragment key={pg.canonical_url}>
                       <tr
-                        onClick={() => setExpandedPage(isExpanded ? null : pg.canonical_url)}
+                        onClick={() => {
+                          if (isExpanded) {
+                            setExpandedPage(null);
+                          } else {
+                            setExpandedPage(pg.canonical_url);
+                            setPageSection("all");
+                          }
+                        }}
                         className="hover:bg-slate-800/40 cursor-pointer"
                       >
                         <td className="py-3.5 px-4 max-w-xl">
@@ -438,14 +448,30 @@ export function KeywordBridgeTab({
                         <td className="py-3.5 px-3 text-center">
                           <div className="inline-flex flex-wrap justify-center gap-1">
                             {pg.related_prompt_count > 0 && (
-                              <span className="px-2 py-0.5 rounded text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedPage(pg.canonical_url);
+                                  setPageSection("prompts");
+                                }}
+                                title="Click to view all monitored prompts tied to this page"
+                                className="px-2 py-0.5 rounded text-[10px] bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 transition-colors"
+                              >
                                 {pg.related_prompt_count} prompt(s)
-                              </span>
+                              </button>
                             )}
                             {pg.fanout_hit_count > 0 && (
-                              <span className="px-2 py-0.5 rounded text-[10px] bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedPage(pg.canonical_url);
+                                  setPageSection("fanouts");
+                                }}
+                                title="Click to view all observed AI fan-out sub-queries hitting this page"
+                                className="px-2 py-0.5 rounded text-[10px] bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-300 border border-indigo-500/30 transition-colors"
+                              >
                                 {pg.fanout_hit_count}x Fan-Out
-                              </span>
+                              </button>
                             )}
                             {pg.related_prompt_count === 0 && pg.fanout_hit_count === 0 && (
                               <span className="text-[11px] text-slate-600">—</span>
@@ -485,240 +511,430 @@ export function KeywordBridgeTab({
                       {isExpanded && (
                         <tr className="bg-slate-950/85">
                           <td colSpan={7} className="px-6 py-5 space-y-4">
-                            {/* Subtable 1: Search Console Queries Ranking on This Page */}
-                            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5 space-y-2.5">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="font-semibold text-sky-300 text-xs">
-                                  Search Console Queries Ranking on <span className="font-mono text-white">{path}</span>
-                                </div>
-                                {relQueries.length > 0 && (pg.page_queries?.length || 0) > relQueries.length && (
+                            {/* Drawer Section Switcher so Prompts & Fan-Outs are always 1 click away */}
+                            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
+                              <div className="inline-flex flex-wrap rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px]">
+                                {(
+                                  [
+                                    ["all", "All Page Signals"],
+                                    ["prompts", `Monitored Prompts (${(pg.related_prompts || []).length})`],
+                                    ["fanouts", `Observed AI Fan-Outs (${pageFanouts.length})`],
+                                    ["queries", `GSC Queries (${pageQueryRows.length})`],
+                                  ] as const
+                                ).map(([secId, secLabel]) => (
                                   <button
-                                    onClick={() =>
-                                      setShowAllQueriesForPage((prev) => ({
-                                        ...prev,
-                                        [pg.canonical_url]: !showAllQs,
-                                      }))
-                                    }
-                                    className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200"
+                                    key={secId}
+                                    onClick={() => setPageSection(secId)}
+                                    className={`px-2.5 py-1 rounded-md transition-colors ${
+                                      pageSection === secId
+                                        ? "bg-indigo-600 text-white font-medium"
+                                        : "text-slate-400 hover:text-slate-200"
+                                    }`}
                                   >
-                                    {showAllQs
-                                      ? `Show AI-Connected Queries Only (${relQueries.length})`
-                                      : `Show Top ${pg.page_queries.length} Queries on Page (incl. non-AI)`}
+                                    {secLabel}
                                   </button>
-                                )}
+                                ))}
                               </div>
-
-                              <div className="overflow-x-auto">
-                                <table className="w-full text-left border-collapse text-[11px]">
-                                  <thead>
-                                    <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
-                                      <th className="py-1.5 pr-3">GSC Search Query</th>
-                                      <th className="py-1.5 px-2 text-right">Page Clicks</th>
-                                      <th className="py-1.5 px-2 text-right">Page Impr.</th>
-                                      <th className="py-1.5 px-2 text-right">Site CTR Δ</th>
-                                      <th className="py-1.5 px-2 text-right">Pos</th>
-                                      <th className="py-1.5 px-2 text-center">SERP AIO</th>
-                                      <th className="py-1.5 px-2 text-center">Bridge Hits</th>
-                                      <th className="py-1.5 pl-2 text-right">Enrich / Expand</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-slate-800/60">
-                                    {pageQueryRows.map((rq: any) => (
-                                      <tr key={rq.query} className="hover:bg-slate-800/30">
-                                        <td className="py-2 pr-3 font-medium text-slate-100">
-                                          {rq.query}
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono text-slate-200">
-                                          {rq.clicks.toLocaleString()}
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono text-slate-300">
-                                          {rq.impressions.toLocaleString()}
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono">
-                                          {typeof rq.site_ctr_delta_pct === "number" ? (
-                                            <span
-                                              className={`px-1.5 py-0.5 rounded text-[10px] ${
-                                                rq.site_ctr_delta_pct <= -20
-                                                  ? "bg-rose-500/20 text-rose-300"
-                                                  : rq.site_ctr_delta_pct > 5
-                                                  ? "bg-emerald-500/15 text-emerald-300"
-                                                  : "bg-slate-800 text-slate-400"
-                                              }`}
-                                            >
-                                              {rq.site_ctr_delta_pct > 0
-                                                ? `+${rq.site_ctr_delta_pct}%`
-                                                : `${rq.site_ctr_delta_pct}%`}
-                                            </span>
-                                          ) : (
-                                            <span className="text-slate-600">—</span>
-                                          )}
-                                        </td>
-                                        <td className="py-2 px-2 text-right font-mono text-slate-300">
-                                          {rq.avg_position}
-                                        </td>
-                                        <td className="py-2 px-2 text-center">
-                                          {rq.has_ai_overview !== null && rq.has_ai_overview !== undefined ? (
-                                            <span
-                                              className={`px-1.5 py-0.5 rounded text-[10px] ${
-                                                rq.has_ai_overview
-                                                  ? rq.aio_brand_cited
-                                                    ? "bg-emerald-500/20 text-emerald-300"
-                                                    : "bg-amber-500/20 text-amber-300"
-                                                  : "bg-slate-800 text-slate-400"
-                                              }`}
-                                            >
-                                              {rq.has_ai_overview
-                                                ? rq.aio_brand_cited
-                                                  ? "AIO Cited"
-                                                  : "AIO (Omitted)"
-                                                : "No AIO"}
-                                            </span>
-                                          ) : (
-                                            <span className="text-slate-600">Not enriched</span>
-                                          )}
-                                        </td>
-                                        <td className="py-2 px-2 text-center">
-                                          <div className="inline-flex gap-1">
-                                            {rq.prompt_count > 0 && (
-                                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
-                                                {rq.prompt_count} prompt(s)
-                                              </span>
-                                            )}
-                                            {rq.fanout_count > 0 && (
-                                              <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 text-[10px]">
-                                                {rq.fanout_count}x fan-out
-                                              </span>
-                                            )}
-                                          </div>
-                                        </td>
-                                        <td className="py-2 pl-2 text-right">
-                                          <div className="inline-flex items-center gap-1">
-                                            <button
-                                              disabled={enrichMut.isPending}
-                                              onClick={() => enrichMut.mutate(rq.query)}
-                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 text-[10px]"
-                                            >
-                                              <Compass className="w-2.5 h-2.5" /> Signals
-                                            </button>
-                                            <button
-                                              disabled={synthMut.isPending}
-                                              onClick={() => synthMut.mutate(rq.query)}
-                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-indigo-300 text-[10px]"
-                                            >
-                                              <Plus className="w-2.5 h-2.5" /> Prompts
-                                            </button>
-                                          </div>
-                                        </td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
+                              <span className="text-[11px] text-slate-400">
+                                Tip: Click any query row or <strong className="text-indigo-300">fan-out / prompt</strong> pill below to inspect that query&rsquo;s exact matches
+                              </span>
                             </div>
+
+                            {/* Subtable 1: Search Console Queries Ranking on This Page */}
+                            {(pageSection === "all" || pageSection === "queries") && (
+                              <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5 space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="font-semibold text-sky-300 text-xs">
+                                    Search Console Queries Ranking on <span className="font-mono text-white">{path}</span>
+                                  </div>
+                                  {relQueries.length > 0 && (pg.page_queries?.length || 0) > relQueries.length && (
+                                    <button
+                                      onClick={() =>
+                                        setShowAllQueriesForPage((prev) => ({
+                                          ...prev,
+                                          [pg.canonical_url]: !showAllQs,
+                                        }))
+                                      }
+                                      className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200"
+                                    >
+                                      {showAllQs
+                                        ? `Show AI-Connected Queries Only (${relQueries.length})`
+                                        : `Show Top ${pg.page_queries.length} Queries on Page (incl. non-AI)`}
+                                    </button>
+                                  )}
+                                </div>
+
+                                <div
+                                  className={`overflow-x-auto ${
+                                    pageSection === "all" ? "max-h-72 overflow-y-auto pr-1" : ""
+                                  }`}
+                                >
+                                  <table className="w-full text-left border-collapse text-[11px]">
+                                    <thead className="sticky top-0 bg-slate-900 z-10">
+                                      <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
+                                        <th
+                                          className="py-1.5 pr-3 cursor-help underline decoration-dotted decoration-slate-600 underline-offset-4"
+                                          title="Exact Google Search Console query where this specific URL earned impressions. Click any connected row to inspect its prompts & fan-outs."
+                                        >
+                                          GSC Search Query
+                                        </th>
+                                        <th
+                                          className="py-1.5 px-2 text-right cursor-help underline decoration-dotted decoration-slate-600 underline-offset-4"
+                                          title="Organic clicks earned specifically by THIS landing page for this query."
+                                        >
+                                          Page Clicks
+                                        </th>
+                                        <th
+                                          className="py-1.5 px-2 text-right cursor-help underline decoration-dotted decoration-slate-600 underline-offset-4"
+                                          title="Organic impressions earned specifically by THIS landing page for this query."
+                                        >
+                                          Page Impr.
+                                        </th>
+                                        <th
+                                          className="py-1.5 px-2 text-right cursor-help underline decoration-dotted decoration-slate-600 underline-offset-4"
+                                          title="Sitewide period-over-period organic CTR % change for this query (2nd half of synced date range vs. 1st half)."
+                                        >
+                                          Site CTR Δ
+                                        </th>
+                                        <th
+                                          className="py-1.5 px-2 text-right cursor-help underline decoration-dotted decoration-slate-600 underline-offset-4"
+                                          title="Impression-weighted average Google organic ranking position for THIS landing page on this query."
+                                        >
+                                          Page Pos
+                                        </th>
+                                        <th
+                                          className="py-1.5 px-2 text-center cursor-help underline decoration-dotted decoration-slate-600 underline-offset-4"
+                                          title="Live Google SERP AI Overview status (whether Google renders an AI Overview on this query and whether your domain is cited or omitted)."
+                                        >
+                                          SERP AIO
+                                        </th>
+                                        <th
+                                          className="py-1.5 px-2 text-center cursor-help underline decoration-dotted decoration-slate-600 underline-offset-4"
+                                          title="Tracked prompts and observed AI web_search fan-out sub-queries matched to this GSC query. Click any badge to expand!"
+                                        >
+                                          Bridge Hits (Click)
+                                        </th>
+                                        <th
+                                          className="py-1.5 pl-2 text-right cursor-help underline decoration-dotted decoration-slate-600 underline-offset-4"
+                                          title="Signals = fetch live SerpApi AIO/PAA/Autocomplete for this query. + Synth = generate 3 new tracked prompts from this query."
+                                        >
+                                          Actions
+                                        </th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-800/60">
+                                      {pageQueryRows.map((rq: any) => {
+                                        const subKey = `${pg.canonical_url}::${rq.query}`;
+                                        const canExpandSub =
+                                          (rq.prompt_count || 0) > 0 || (rq.fanout_count || 0) > 0;
+                                        const isSubExpanded = expandedSubQuery === subKey;
+                                        const qPrompts: any[] = rq.mapped_prompts || [];
+                                        const qFanouts: any[] = rq.fanout_details || [];
+
+                                        return (
+                                          <Fragment key={rq.query}>
+                                            <tr
+                                              onClick={() => {
+                                                if (canExpandSub) {
+                                                  setExpandedSubQuery(isSubExpanded ? null : subKey);
+                                                }
+                                              }}
+                                              className={`hover:bg-slate-800/40 ${
+                                                canExpandSub ? "cursor-pointer" : ""
+                                              }`}
+                                            >
+                                              <td className="py-2 pr-3 font-medium text-slate-100">
+                                                <div className="flex items-center gap-1">
+                                                  {canExpandSub ? (
+                                                    isSubExpanded ? (
+                                                      <ChevronDown className="w-3 h-3 text-indigo-400 shrink-0" />
+                                                    ) : (
+                                                      <ChevronRight className="w-3 h-3 text-slate-500 shrink-0" />
+                                                    )
+                                                  ) : (
+                                                    <span className="w-3 inline-block shrink-0" />
+                                                  )}
+                                                  <span>{rq.query}</span>
+                                                </div>
+                                              </td>
+                                              <td className="py-2 px-2 text-right font-mono text-slate-200">
+                                                {rq.clicks.toLocaleString()}
+                                              </td>
+                                              <td className="py-2 px-2 text-right font-mono text-slate-300">
+                                                {rq.impressions.toLocaleString()}
+                                              </td>
+                                              <td className="py-2 px-2 text-right font-mono">
+                                                {typeof rq.site_ctr_delta_pct === "number" ? (
+                                                  <span
+                                                    className={`px-1.5 py-0.5 rounded text-[10px] ${
+                                                      rq.site_ctr_delta_pct <= -20
+                                                        ? "bg-rose-500/20 text-rose-300"
+                                                        : rq.site_ctr_delta_pct > 5
+                                                        ? "bg-emerald-500/15 text-emerald-300"
+                                                        : "bg-slate-800 text-slate-400"
+                                                    }`}
+                                                  >
+                                                    {rq.site_ctr_delta_pct > 0
+                                                      ? `+${rq.site_ctr_delta_pct}%`
+                                                      : `${rq.site_ctr_delta_pct}%`}
+                                                  </span>
+                                                ) : (
+                                                  <span className="text-slate-600">—</span>
+                                                )}
+                                              </td>
+                                              <td className="py-2 px-2 text-right font-mono text-slate-300">
+                                                {rq.avg_position}
+                                              </td>
+                                              <td className="py-2 px-2 text-center">
+                                                {rq.has_ai_overview !== null && rq.has_ai_overview !== undefined ? (
+                                                  <span
+                                                    className={`px-1.5 py-0.5 rounded text-[10px] ${
+                                                      rq.has_ai_overview
+                                                        ? rq.aio_brand_cited
+                                                          ? "bg-emerald-500/20 text-emerald-300"
+                                                          : "bg-amber-500/20 text-amber-300"
+                                                        : "bg-slate-800 text-slate-400"
+                                                    }`}
+                                                  >
+                                                    {rq.has_ai_overview
+                                                      ? rq.aio_brand_cited
+                                                        ? "AIO Cited"
+                                                        : "AIO (Omitted)"
+                                                      : "No AIO"}
+                                                  </span>
+                                                ) : (
+                                                  <span className="text-slate-600">Not enriched</span>
+                                                )}
+                                              </td>
+                                              <td className="py-2 px-2 text-center">
+                                                <div className="inline-flex gap-1">
+                                                  {rq.prompt_count > 0 && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-500/30 text-emerald-300 text-[10px]">
+                                                      {rq.prompt_count} prompt(s)
+                                                    </span>
+                                                  )}
+                                                  {rq.fanout_count > 0 && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-500/30 text-indigo-300 text-[10px]">
+                                                      {rq.fanout_count}x fan-out
+                                                    </span>
+                                                  )}
+                                                </div>
+                                              </td>
+                                              <td
+                                                className="py-2 pl-2 text-right"
+                                                onClick={(e) => e.stopPropagation()}
+                                              >
+                                                <div className="inline-flex items-center gap-1">
+                                                  <button
+                                                    disabled={enrichMut.isPending}
+                                                    onClick={() => enrichMut.mutate(rq.query)}
+                                                    title="Fetch live Google SERP AIO, Organic Top-10, PAA & Autocomplete signals"
+                                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 text-[10px]"
+                                                  >
+                                                    <Compass className="w-2.5 h-2.5" /> Signals
+                                                  </button>
+                                                  <button
+                                                    disabled={synthMut.isPending}
+                                                    onClick={() => synthMut.mutate(rq.query)}
+                                                    title="Synthesize 3 new buyer prompts from this Search Console query"
+                                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-indigo-300 text-[10px]"
+                                                  >
+                                                    <Plus className="w-2.5 h-2.5" /> Synth
+                                                  </button>
+                                                </div>
+                                              </td>
+                                            </tr>
+
+                                            {isSubExpanded && (
+                                              <tr className="bg-slate-950/90">
+                                                <td colSpan={8} className="px-4 py-3">
+                                                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-[11px]">
+                                                    <div className="rounded border border-slate-800 bg-slate-900/70 p-2.5 space-y-1.5">
+                                                      <div className="font-semibold text-emerald-300">
+                                                        Prompts Matched to &ldquo;{rq.query}&rdquo; ({qPrompts.length})
+                                                      </div>
+                                                      {qPrompts.length === 0 ? (
+                                                        <p className="text-slate-500">
+                                                          No prompt maps directly as its primary keyword (connected via AI fan-out on the right).
+                                                        </p>
+                                                      ) : (
+                                                        qPrompts.map((mp: any) => (
+                                                          <div key={mp.prompt_id} className="py-1 space-y-1 border-b border-slate-800/60 last:border-0">
+                                                            <div className="flex items-start justify-between gap-2">
+                                                              <span className="text-slate-100 font-medium">
+                                                                {mp.prompt_text}
+                                                              </span>
+                                                              <button
+                                                                onClick={() => onInspectPrompt(mp.prompt_id)}
+                                                                className="text-indigo-300 hover:underline shrink-0"
+                                                              >
+                                                                Inspect ↗
+                                                              </button>
+                                                            </div>
+                                                            <SurfaceMiniBadges surfaces={mp.surfaces} />
+                                                          </div>
+                                                        ))
+                                                      )}
+                                                    </div>
+
+                                                    <div className="rounded border border-slate-800 bg-slate-900/70 p-2.5 space-y-1.5">
+                                                      <div className="font-semibold text-indigo-300">
+                                                        AI `web_search` Fan-Outs Matched to &ldquo;{rq.query}&rdquo; ({qFanouts.length})
+                                                      </div>
+                                                      {qFanouts.length === 0 ? (
+                                                        <p className="text-slate-500">No fan-out sub-queries matched this query.</p>
+                                                      ) : (
+                                                        <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+                                                          {qFanouts.map((fd: any, fi: number) => (
+                                                            <div key={fi} className="py-1 border-b border-slate-800/60 last:border-0 space-y-0.5">
+                                                              <div className="flex items-center justify-between gap-2">
+                                                                <span className="font-mono text-indigo-200">
+                                                                  &ldquo;{fd.fanout_query}&rdquo;
+                                                                </span>
+                                                                <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                                                                  {fd.match_method} ({fd.similarity})
+                                                                </span>
+                                                              </div>
+                                                              <div className="flex items-center justify-between gap-2 text-slate-400">
+                                                                <span className="truncate">From prompt: {fd.prompt_text}</span>
+                                                                <button
+                                                                  onClick={() => onInspectPrompt(fd.prompt_id)}
+                                                                  className="text-indigo-300 hover:underline shrink-0"
+                                                                >
+                                                                  View Run ↗
+                                                                </button>
+                                                              </div>
+                                                            </div>
+                                                          ))}
+                                                        </div>
+                                                      )}
+                                                    </div>
+                                                  </div>
+                                                </td>
+                                              </tr>
+                                            )}
+                                          </Fragment>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            )}
 
                             {/* Side-by-Side: Monitored Prompts + Observed AI Fan-Out Queries for This Page */}
-                            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
-                              <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5 space-y-2">
-                                <div className="font-semibold text-emerald-300 flex items-center justify-between">
-                                  <span>
-                                    Monitored Prompts Tied to This Page ({(pg.related_prompts || []).length})
-                                  </span>
-                                  <span className="text-[10px] font-normal text-slate-400">
-                                    Cited &amp; direct matches shown first
-                                  </span>
-                                </div>
+                            {(pageSection === "all" || pageSection === "prompts" || pageSection === "fanouts") && (
+                              <div
+                                className={`grid grid-cols-1 ${
+                                  pageSection === "all" ? "lg:grid-cols-2" : ""
+                                } gap-4 text-xs`}
+                              >
+                                {(pageSection === "all" || pageSection === "prompts") && (
+                                  <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5 space-y-2">
+                                    <div className="font-semibold text-emerald-300 flex items-center justify-between">
+                                      <span>
+                                        Monitored Prompts Tied to This Page ({(pg.related_prompts || []).length})
+                                      </span>
+                                      <span className="text-[10px] font-normal text-slate-400">
+                                        Cited &amp; direct matches shown first
+                                      </span>
+                                    </div>
 
-                                {!pg.related_prompts?.length ? (
-                                  <p className="text-slate-500 text-[11px]">
-                                    No monitored prompts connect to this URL yet. Click <strong>+ Prompts</strong> on any query above to generate buyer prompts for this page.
-                                  </p>
-                                ) : (
-                                  <div className="divide-y divide-slate-800/80 max-h-80 overflow-y-auto pr-1">
-                                    {pg.related_prompts.map((rp: any) => (
-                                      <div key={rp.prompt_id} className="py-2.5 first:pt-0 last:pb-0 space-y-1.5">
-                                        <div className="flex items-start justify-between gap-2">
-                                          <span className="text-slate-100 font-medium leading-snug">
-                                            {rp.prompt_text}
-                                          </span>
-                                          <button
-                                            onClick={() => onInspectPrompt(rp.prompt_id)}
-                                            className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-300 text-[11px] shrink-0"
-                                          >
-                                            Inspect <ArrowUpRight className="w-3 h-3" />
-                                          </button>
-                                        </div>
-                                        <div className="flex flex-wrap items-center gap-1.5">
-                                          {(rp.via || []).map((v: string) => (
-                                            <span
-                                              key={v}
-                                              className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${
-                                                v.startsWith("cited:")
-                                                  ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
-                                                  : v === "gsc_query"
-                                                  ? "bg-sky-500/15 text-sky-300"
-                                                  : "bg-slate-800 text-slate-300"
-                                              }`}
-                                            >
-                                              {v.replace("_", " ")}
-                                            </span>
-                                          ))}
-                                          {rp.matched_queries?.length > 0 && (
-                                            <span className="text-[10px] text-slate-400 truncate">
-                                              via &ldquo;{rp.matched_queries.join('", "')}&rdquo;
-                                            </span>
-                                          )}
-                                        </div>
-                                        <SurfaceMiniBadges surfaces={rp.surfaces} />
+                                    {!pg.related_prompts?.length ? (
+                                      <p className="text-slate-500 text-[11px]">
+                                        No monitored prompts connect to this URL yet. Click <strong>+ Synth</strong> on any query above to generate buyer prompts for this page.
+                                      </p>
+                                    ) : (
+                                      <div className="divide-y divide-slate-800/80 max-h-80 overflow-y-auto pr-1">
+                                        {pg.related_prompts.map((rp: any) => (
+                                          <div key={rp.prompt_id} className="py-2.5 first:pt-0 last:pb-0 space-y-1.5">
+                                            <div className="flex items-start justify-between gap-2">
+                                              <span className="text-slate-100 font-medium leading-snug">
+                                                {rp.prompt_text}
+                                              </span>
+                                              <button
+                                                onClick={() => onInspectPrompt(rp.prompt_id)}
+                                                className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-300 text-[11px] shrink-0"
+                                              >
+                                                Inspect <ArrowUpRight className="w-3 h-3" />
+                                              </button>
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              {(rp.via || []).map((v: string) => (
+                                                <span
+                                                  key={v}
+                                                  className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${
+                                                    v.startsWith("cited:")
+                                                      ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+                                                      : v === "gsc_query"
+                                                      ? "bg-sky-500/15 text-sky-300"
+                                                      : "bg-slate-800 text-slate-300"
+                                                  }`}
+                                                >
+                                                  {v.replace("_", " ")}
+                                                </span>
+                                              ))}
+                                              {rp.matched_queries?.length > 0 && (
+                                                <span className="text-[10px] text-slate-400 truncate">
+                                                  via &ldquo;{rp.matched_queries.join('", "')}&rdquo;
+                                                </span>
+                                              )}
+                                            </div>
+                                            <SurfaceMiniBadges surfaces={rp.surfaces} />
+                                          </div>
+                                        ))}
                                       </div>
-                                    ))}
+                                    )}
+                                  </div>
+                                )}
+
+                                {(pageSection === "all" || pageSection === "fanouts") && (
+                                  <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5 space-y-2">
+                                    <div className="font-semibold text-indigo-300 flex items-center justify-between">
+                                      <span>
+                                        Observed AI `web_search` Fan-Outs Hitting This Page ({pageFanouts.length})
+                                      </span>
+                                      <span className="text-[10px] font-normal text-slate-400">
+                                        AI sub-queries matching this page&rsquo;s GSC keywords
+                                      </span>
+                                    </div>
+
+                                    {pageFanouts.length === 0 ? (
+                                      <p className="text-slate-500 text-[11px]">
+                                        No observed OpenAI `web_search` fan-out sub-queries matched this page&rsquo;s keywords yet.
+                                      </p>
+                                    ) : (
+                                      <div className="divide-y divide-slate-800/80 max-h-80 overflow-y-auto pr-1">
+                                        {pageFanouts.map((fd: any, idx: number) => (
+                                          <div key={idx} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
+                                            <div className="flex items-start justify-between gap-2">
+                                              <span className="font-mono text-indigo-200 leading-snug">
+                                                &ldquo;{fd.fanout_query}&rdquo;
+                                              </span>
+                                              <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-mono text-[10px] shrink-0">
+                                                {fd.match_method} ({fd.similarity})
+                                              </span>
+                                            </div>
+                                            <div className="text-[10px] text-sky-300/90">
+                                              Matched GSC query on this page: <span className="font-mono">&ldquo;{fd.matched_gsc_query}&rdquo;</span>
+                                            </div>
+                                            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                                              <span className="truncate">Prompt: {fd.prompt_text}</span>
+                                              <button
+                                                onClick={() => onInspectPrompt(fd.prompt_id)}
+                                                className="inline-flex items-center gap-0.5 text-indigo-300 hover:underline shrink-0"
+                                              >
+                                                View Run <ArrowUpRight className="w-3 h-3" />
+                                              </button>
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
                                   </div>
                                 )}
                               </div>
-
-                              <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5 space-y-2">
-                                <div className="font-semibold text-indigo-300 flex items-center justify-between">
-                                  <span>
-                                    Observed AI `web_search` Fan-Outs Hitting This Page ({pageFanouts.length})
-                                  </span>
-                                  <span className="text-[10px] font-normal text-slate-400">
-                                    AI sub-queries matching this page&rsquo;s GSC keywords
-                                  </span>
-                                </div>
-
-                                {pageFanouts.length === 0 ? (
-                                  <p className="text-slate-500 text-[11px]">
-                                    No observed OpenAI `web_search` fan-out sub-queries matched this page&rsquo;s keywords yet.
-                                  </p>
-                                ) : (
-                                  <div className="divide-y divide-slate-800/80 max-h-80 overflow-y-auto pr-1">
-                                    {pageFanouts.map((fd: any, idx: number) => (
-                                      <div key={idx} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
-                                        <div className="flex items-start justify-between gap-2">
-                                          <span className="font-mono text-indigo-200 leading-snug">
-                                            &ldquo;{fd.fanout_query}&rdquo;
-                                          </span>
-                                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-mono text-[10px] shrink-0">
-                                            {fd.match_method} ({fd.similarity})
-                                          </span>
-                                        </div>
-                                        <div className="text-[10px] text-sky-300/90">
-                                          Matched GSC query on this page: <span className="font-mono">&ldquo;{fd.matched_gsc_query}&rdquo;</span>
-                                        </div>
-                                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-                                          <span className="truncate">Prompt: {fd.prompt_text}</span>
-                                          <button
-                                            onClick={() => onInspectPrompt(fd.prompt_id)}
-                                            className="inline-flex items-center gap-0.5 text-indigo-300 hover:underline shrink-0"
-                                          >
-                                            View Run <ArrowUpRight className="w-3 h-3" />
-                                          </button>
-                                        </div>
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
+                            )}
                           </td>
                         </tr>
                       )}

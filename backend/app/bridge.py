@@ -870,6 +870,8 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
                 "autocomplete": (g_meta.get("autocomplete") or [])[:6] if g_meta else [],
                 "prompt_count": len(mp_list),
                 "fanout_count": len(mf_list),
+                "mapped_prompts": mp_list[:15],
+                "fanout_details": mf_list[:25],
                 "is_ai_connected": is_q_connected,
             }
             enriched_page_queries.append(q_entry)
