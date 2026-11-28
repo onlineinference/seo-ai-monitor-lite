@@ -635,10 +635,11 @@ def test_gsc_match_index_deterministic_idf_and_impressions_tiebreak(
         {"query": "outer banks beach rentals", "normalized_query": "outer banks beach rentals", "impressions": 900},
         {"query": "rentals outer banks", "normalized_query": "rentals outer banks", "impressions": 500},
         {"query": "kayaking outer banks", "normalized_query": "kayaking outer banks", "impressions": 5},
+        {"query": "outer banks tourism", "normalized_query": "outer banks tourism", "impressions": 1},
     ]
     idx = _GscMatchIndex(gsc_queries, {})
 
-    # 1. Exact 3-token lexical tie where 'kayaking' has much higher IDF than ubiquitous 'rentals'
+    # 1. Exact 3-token lexical tie where 'kayaking' beats both ubiquitous 'rentals' and AI fan-out 'tourism' modifier
     m_kayak = idx.match("Outer Banks kayaking paddleboarding official tourism launches rentals")
     assert m_kayak is not None
     assert m_kayak["query"] == "kayaking outer banks"

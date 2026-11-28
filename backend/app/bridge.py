@@ -26,6 +26,15 @@ STOPWORDS = {
     "vs", "what", "which", "with", "your",
 }
 
+# Generic SERP/authority modifier words frequently appended by AI search fan-outs
+# ("official tourism", "official visitor guide", "lodging options/types") so they
+# don't outrank genuine topical entities (e.g. "kayaking", "hotels") on exact ties.
+SEARCH_MODIFIER_TOKENS = {
+    "guide", "guides", "info", "information", "official", "options", "overview",
+    "page", "recommendations", "resources", "site", "tips", "tourism", "types",
+    "visitor", "visitors", "website",
+}
+
 CANNIBALIZATION_MIN_IMPRESSIONS = 100
 CANNIBALIZATION_MAX_POS_SLIP = 1.5
 VALID_INTENTS = {"evaluation", "comparison", "best_for", "implementation"}
@@ -502,7 +511,11 @@ class _GscMatchIndex:
         )
         n_docs = max(1, len(gsc_queries))
         self.token_idf: dict[str, float] = {
-            tok: math.log((n_docs + 1.0) / (len(idxs) + 1.0)) + 1.0
+            tok: (
+                1.0
+                if tok in SEARCH_MODIFIER_TOKENS
+                else math.log((n_docs + 1.0) / (len(idxs) + 1.0)) + 1.0
+            )
             for tok, idxs in self.inv_tokens.items()
         }
 
@@ -547,7 +560,7 @@ class _GscMatchIndex:
 
         best_idx: int | None = None
         best_score = 0.0
-        best_tie: tuple[float, float, int] = (0.0, 0.0, -10**9)
+        best_idf = -1.0
         best_method = "token"
         t_vec = self.vec_map.get(norm)
 
@@ -556,7 +569,8 @@ class _GscMatchIndex:
         len_a = len(t_toks)
         if len_a > 0:
             overlap: Counter[int] = Counter()
-            for tok in sorted(t_toks):
+            # Visit rarest domain tokens first so best_score reaches max early and prunes ubiquitous stems
+            for tok in sorted(t_toks, key=lambda t: (-self.token_idf.get(t, 0.0), t)):
                 idxs = self.inv_tokens.get(tok)
                 if idxs:
                     overlap.update(idxs)
@@ -574,13 +588,25 @@ class _GscMatchIndex:
                 )
                 if tok_sim < best_score:
                     continue
-                matched_idf = round(
-                    sum(self.token_idf.get(t, 1.0) for t in (t_toks & self.tokens_by_idx[q_idx])),
-                    4,
-                )
-                cand_tie = (tok_sim, matched_idf, -q_idx)
-                if cand_tie <= best_tie:
-                    continue
+                cand_idf = -1.0
+                if tok_sim == best_score and best_idx is not None:
+                    if best_idf < 0.0:
+                        best_idf = round(
+                            sum(
+                                self.token_idf.get(t, 1.0)
+                                for t in (t_toks & self.tokens_by_idx[best_idx])
+                            ),
+                            4,
+                        )
+                    cand_idf = round(
+                        sum(
+                            self.token_idf.get(t, 1.0)
+                            for t in (t_toks & self.tokens_by_idx[q_idx])
+                        ),
+                        4,
+                    )
+                    if (cand_idf, -q_idx) <= (best_idf, -best_idx):
+                        continue
                 cand_norm = self.gsc_queries[q_idx]["normalized_query"]
                 if blocked_cands and cand_norm in blocked_cands:
                     continue
@@ -592,8 +618,11 @@ class _GscMatchIndex:
                         and float(np.dot(g_vec, t_vec)) < eff_veto
                     ):
                         continue
-                best_score = tok_sim
-                best_tie = cand_tie
+                if tok_sim > best_score:
+                    best_score = tok_sim
+                    best_idf = -1.0
+                else:
+                    best_idf = cand_idf
                 best_idx = q_idx
                 best_method = "token"
 
@@ -1273,7 +1302,7 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
         "fanout_matches": fanout_matches,
     }
     if b_stamp is not None:
-        _BRIDGE_FULL_CACHE = (b_stamp, result)
+        _BRIDGE_FULL_CACHE = (_full_bridge_stamp(), result)
     return result
 
 
