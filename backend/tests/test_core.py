@@ -619,3 +619,34 @@ async def test_weave_human_feedback_wrong_intent_suppression_calibration_and_rol
             assert any(fd["fanout_query"] == fanout_txt for fd in audit_restored["fanout_details"])
 
 
+def test_gsc_match_index_deterministic_idf_and_impressions_tiebreak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.bridge import _GscMatchIndex
+    from app.db import init_db
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "tiebreak.db"))
+    init_db()
+
+    gsc_queries = [
+        {"query": "outer banks rentals", "normalized_query": "outer banks rentals", "impressions": 7415},
+        {"query": "outer banks homes rentals", "normalized_query": "outer banks homes rentals", "impressions": 1200},
+        {"query": "outer banks beach rentals", "normalized_query": "outer banks beach rentals", "impressions": 900},
+        {"query": "rentals outer banks", "normalized_query": "rentals outer banks", "impressions": 500},
+        {"query": "kayaking outer banks", "normalized_query": "kayaking outer banks", "impressions": 5},
+    ]
+    idx = _GscMatchIndex(gsc_queries, {})
+
+    # 1. Exact 3-token lexical tie where 'kayaking' has much higher IDF than ubiquitous 'rentals'
+    m_kayak = idx.match("Outer Banks kayaking paddleboarding official tourism launches rentals")
+    assert m_kayak is not None
+    assert m_kayak["query"] == "kayaking outer banks"
+
+    # 2. Exact word-order tie ('outer banks rentals' vs 'rentals outer banks') falls back to higher GSC impressions (-q_idx)
+    m_rental = idx.match("outer banks rentals weekly")
+    assert m_rental is not None
+    assert m_rental["query"] == "outer banks rentals"
+
+
+

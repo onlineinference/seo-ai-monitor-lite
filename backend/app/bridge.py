@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import re
 from collections import Counter
 from typing import Any
@@ -499,6 +500,11 @@ class _GscMatchIndex:
         self.emb_matrix: np.ndarray | None = (
             np.vstack(emb_rows) if emb_rows else None
         )
+        n_docs = max(1, len(gsc_queries))
+        self.token_idf: dict[str, float] = {
+            tok: math.log((n_docs + 1.0) / (len(idxs) + 1.0)) + 1.0
+            for tok, idxs in self.inv_tokens.items()
+        }
 
         cal = get_active_calibration()
         self.default_min_token = float(cal.get("min_token_score", 0.48))
@@ -541,15 +547,16 @@ class _GscMatchIndex:
 
         best_idx: int | None = None
         best_score = 0.0
+        best_tie: tuple[float, float, int] = (0.0, 0.0, -10**9)
         best_method = "token"
         t_vec = self.vec_map.get(norm)
 
-        # 1. Fast integer-counted inverted token overlap over candidate GSC queries
+        # 1. Fast integer-counted inverted token overlap with deterministic IDF + impressions tie-break
         t_toks = _content_tokens(norm)
         len_a = len(t_toks)
         if len_a > 0:
             overlap: Counter[int] = Counter()
-            for tok in t_toks:
+            for tok in sorted(t_toks):
                 idxs = self.inv_tokens.get(tok)
                 if idxs:
                     overlap.update(idxs)
@@ -559,14 +566,20 @@ class _GscMatchIndex:
                 if len_b == 0:
                     continue
                 min_len = len_a if len_a < len_b else len_b
-                # Fast upper-bound prune before float division
                 if 0.45 * (inter / min_len) + 0.55 * (inter / (len_a + len_b - inter)) < eff_tok:
                     continue
                 tok_sim = round(
                     0.55 * (inter / (len_a + len_b - inter)) + 0.45 * (inter / min_len),
                     4,
                 )
-                if tok_sim <= best_score:
+                if tok_sim < best_score:
+                    continue
+                matched_idf = round(
+                    sum(self.token_idf.get(t, 1.0) for t in (t_toks & self.tokens_by_idx[q_idx])),
+                    4,
+                )
+                cand_tie = (tok_sim, matched_idf, -q_idx)
+                if cand_tie <= best_tie:
                     continue
                 cand_norm = self.gsc_queries[q_idx]["normalized_query"]
                 if blocked_cands and cand_norm in blocked_cands:
@@ -580,6 +593,7 @@ class _GscMatchIndex:
                     ):
                         continue
                 best_score = tok_sim
+                best_tie = cand_tie
                 best_idx = q_idx
                 best_method = "token"
 
