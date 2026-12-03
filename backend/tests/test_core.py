@@ -800,6 +800,85 @@ async def test_calibration_scores_real_matcher_on_holdout_and_never_edits_versio
             assert _stored_citation_category() == "editorial"
 
 
+@pytest.mark.asyncio
+async def test_rejudge_framing_fills_unjudged_runs_and_leaves_failures_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import app.weave_ops as weave_ops
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "rejudge.db"))
+    monkeypatch.setattr(settings, "railway_environment", "")
+    monkeypatch.setattr(settings, "app_password", "")
+    monkeypatch.setattr(settings, "openai_api_key", "sk-test-not-real")
+    monkeypatch.setattr(settings, "wandb_api_key", "")
+
+    judge_calls: list[str] = []
+
+    class _FakeCompletions:
+        async def create(self, *, messages: list[dict[str, str]], **_kwargs: object) -> SimpleNamespace:
+            answer = messages[1]["content"]
+            judge_calls.append(answer)
+            if "JUDGE-DOWN" in answer:
+                raise RuntimeError("You have no credits remaining")
+            # An empty reply must count as a failed judgment, not as a neutral one
+            content = "" if "EMPTY-REPLY" in answer else json.dumps(
+                {"framing": "viable_alternative", "rationale": "Listed among good options."}
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")]
+            )
+
+    class _FakeOpenAI:
+        def __init__(self, **_kwargs: object) -> None:
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+    monkeypatch.setattr(weave_ops, "AsyncOpenAI", _FakeOpenAI)
+
+    def _framings() -> dict[str, tuple[str, str]]:
+        with get_conn() as conn:
+            return {
+                str(r["queried_text"]): (str(r["framing"]), str(r["framing_rationale"]))
+                for r in conn.execute("SELECT queried_text, framing, framing_rationale FROM prompt_runs")
+            }
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with get_conn() as conn:
+                conn.execute("INSERT INTO prompts (prompt_text) VALUES ('best widget makers')")
+                conn.executemany(
+                    """
+                    INSERT INTO prompt_runs (prompt_id, surface, queried_text, raw_markdown, brand_mentioned, framing, framing_rationale)
+                    VALUES (1, 'chatgpt', ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        ("unjudged", "My Brand is one of several good widget makers.", 1, "not_mentioned", ""),
+                        ("judge-fails", "My Brand is fine. JUDGE-DOWN", 1, "not_mentioned", ""),
+                        ("empty-reply", "My Brand is fine. EMPTY-REPLY", 1, "not_mentioned", ""),
+                        ("already-judged", "My Brand is the top pick.", 1, "recommended_leader", "Named first."),
+                        ("not-mentioned", "Other makers are available.", 0, "not_mentioned", ""),
+                    ],
+                )
+
+            res = await client.post("/api/runs/rejudge-framing")
+            assert res.status_code == 200
+            body = res.json()
+            assert (body["selected"], body["judged"], body["failed"]) == (3, 1, 2)
+            assert body["remaining"] == 2
+            assert "no credits remaining" in body["first_error"] or "no usable label" in body["first_error"]
+            assert len(judge_calls) == 3  # judged and unmentioned runs are never sent to the judge
+
+            framings = _framings()
+            assert framings["unjudged"] == ("viable_alternative", "Listed among good options.")
+            assert framings["judge-fails"] == ("not_mentioned", "")
+            assert framings["empty-reply"] == ("not_mentioned", "")
+            assert framings["already-judged"] == ("recommended_leader", "Named first.")
+            assert framings["not-mentioned"] == ("not_mentioned", "")
+
+
 def test_gsc_match_index_deterministic_idf_and_impressions_tiebreak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -217,14 +217,40 @@ async def classify_brand_framing(
     brand: dict[str, Any],
     few_shots: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
-    """LLM-as-a-Judge framing classifier calibrated dynamically with human disagreement few-shots."""
+    """LLM-as-a-Judge framing classifier calibrated dynamically with human disagreement few-shots.
+
+    Falls back to the deterministic heuristic when there is no API key or the judge call
+    fails, so a scan never stops on a judge error. The failure is logged.
+    """
     if not scored.get("brand_mentioned") or not raw_markdown.strip():
         return "not_mentioned", "Brand was not mentioned in the surface response."
 
-    settings = get_settings()
-    if not settings.openai_api_key.strip():
+    if not get_settings().openai_api_key.strip():
         return _heuristic_brand_framing(raw_markdown, scored, few_shots)
 
+    try:
+        return await _llm_brand_framing(
+            prompt_text=prompt_text,
+            raw_markdown=raw_markdown,
+            scored=scored,
+            brand=brand,
+            few_shots=few_shots,
+        )
+    except Exception as exc:
+        logger.warning("LLM framing judge failed, heuristic used instead: %s", redact_secrets(exc))
+        return _heuristic_brand_framing(raw_markdown, scored, few_shots)
+
+
+async def _llm_brand_framing(
+    *,
+    prompt_text: str,
+    raw_markdown: str,
+    scored: dict[str, Any],
+    brand: dict[str, Any],
+    few_shots: list[dict[str, Any]] | None = None,
+) -> tuple[str, str]:
+    """One judge call. Raises if the call fails or the reply is not a usable framing label."""
+    settings = get_settings()
     few_shot_block = ""
     if few_shots:
         lines = [
@@ -260,26 +286,26 @@ async def classify_brand_framing(
         f"AI Answer:\n{raw_markdown[:3600]}"
     )
 
-    try:
-        client = AsyncOpenAI(api_key=settings.openai_api_key)
-        resp = await client.chat.completions.create(
-            model="gpt-5.4-mini",
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_msg},
-            ],
-            max_completion_tokens=160,
+    client = AsyncOpenAI(api_key=settings.openai_api_key)
+    resp = await client.chat.completions.create(
+        model="gpt-5.4-mini",
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_msg},
+        ],
+        max_completion_tokens=160,
+    )
+    content = resp.choices[0].message.content or ""
+    parsed = json.loads(content) if content.strip() else {}
+    label = str(parsed.get("framing") or "").strip()
+    if label not in VALID_FRAMINGS or label == "not_mentioned":
+        # An empty or off-list reply is a failed judgment, not a neutral one
+        raise ValueError(
+            f"framing judge returned no usable label "
+            f"(finish_reason={resp.choices[0].finish_reason}, reply={content[:80]!r})"
         )
-        parsed = json.loads(resp.choices[0].message.content or "{}")
-        label = str(parsed.get("framing") or "neutral_mention").strip()
-        if label not in VALID_FRAMINGS or label == "not_mentioned":
-            label = "neutral_mention"
-        rationale = str(parsed.get("rationale") or "").strip()[:260]
-        return label, rationale
-    except Exception as exc:
-        logger.debug("LLM framing judge fallback used: %s", redact_secrets(exc))
-        return _heuristic_brand_framing(raw_markdown, scored, few_shots)
+    return label, str(parsed.get("rationale") or "").strip()[:260]
 
 
 # ============================================================================
@@ -1974,6 +2000,95 @@ async def backfill_stored_runs_to_weave(
         "canary_prompt_ids": canary_ids,
         "baseline_cohort_eval": snap_eval,
         "weave_urls": get_weave_urls(),
+    }
+
+
+# A run that mentions the brand can never be judged 'not_mentioned', so this combination only
+# occurs on runs stored before the framing judge existed (the column defaulted to it).
+_UNJUDGED_FRAMING_WHERE = (
+    "pr.brand_mentioned = 1 AND pr.raw_markdown != '' AND pr.framing = 'not_mentioned'"
+)
+
+
+async def rejudge_unjudged_framing(*, limit: int = 60, concurrency: int = 4) -> dict[str, Any]:
+    """Judges framing for stored runs that mention the brand but never went through the judge.
+
+    Uses the stored answer text, so it spends OpenAI judge calls only (no SerpApi or web
+    search). A run whose judge call fails is left untouched and reported, never given a
+    fallback label, so the caller can run this again for as long as a pass judges something.
+    """
+    if not get_settings().openai_api_key.strip():
+        raise ValueError("OPENAI_API_KEY is required to re-judge framing")
+
+    brand = get_brand_profile()
+    dom_ov = get_domain_overrides()
+    few_shots = get_active_calibration().get("framing_few_shots") or []
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT pr.id, pr.raw_markdown, pr.citations_json, pr.organic_top10_json, p.prompt_text
+            FROM prompt_runs pr
+            JOIN prompts p ON p.id = pr.prompt_id
+            WHERE {_UNJUDGED_FRAMING_WHERE}
+            ORDER BY pr.id ASC
+            LIMIT ?
+            """,
+            (max(1, min(limit, 300)),),
+        ).fetchall()
+
+    slots = asyncio.Semaphore(max(1, concurrency))
+    judged = 0
+    no_longer_mentioned = 0
+    errors: list[str] = []
+
+    async def _one(r: Any) -> None:
+        nonlocal judged, no_longer_mentioned
+        raw_md = str(r["raw_markdown"])
+        scored = score_surface_response(
+            raw_markdown=raw_md,
+            citations=jloads(r["citations_json"], []),
+            organic_top10=jloads(r["organic_top10_json"], []),
+            brand=brand,
+            domain_overrides=dom_ov,
+        )
+        if not scored.get("brand_mentioned"):
+            # The brand profile changed since this run was stored; there is nothing to frame
+            no_longer_mentioned += 1
+            return
+        try:
+            async with slots:
+                label, rationale = await _llm_brand_framing(
+                    prompt_text=str(r["prompt_text"]),
+                    raw_markdown=raw_md,
+                    scored=scored,
+                    brand=brand,
+                    few_shots=few_shots,
+                )
+        except Exception as exc:
+            errors.append(redact_secrets(exc))
+            return
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE prompt_runs SET framing = ?, framing_rationale = ? WHERE id = ?",
+                (label, rationale, int(r["id"])),
+            )
+        judged += 1
+
+    await asyncio.gather(*(_one(r) for r in rows))
+
+    with get_conn() as conn:
+        remaining = conn.execute(
+            f"SELECT COUNT(*) AS c FROM prompt_runs pr WHERE {_UNJUDGED_FRAMING_WHERE}"
+        ).fetchone()["c"]
+    if errors:
+        logger.warning("Framing re-judge: %d of %d runs failed: %s", len(errors), len(rows), errors[0])
+    return {
+        "selected": len(rows),
+        "judged": judged,
+        "failed": len(errors),
+        "first_error": errors[0] if errors else "",
+        "no_longer_mentioned": no_longer_mentioned,
+        "remaining": int(remaining),
     }
 
 

@@ -75,6 +75,7 @@ from app.weave_ops import (
     list_weave_disagreements,
     log_cohort_weave_evaluation,
     record_human_feedback,
+    rejudge_unjudged_framing,
     run_calibration_cycle,
     undo_human_feedback,
 )
@@ -675,6 +676,15 @@ async def weave_backfill_route(payload: WeaveBackfillPayload | None = None) -> d
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(exc)) from exc
+
+
+@app.post("/api/runs/rejudge-framing", dependencies=[Depends(verify_passcode)])
+async def rejudge_framing_route(limit: int = 60) -> dict[str, Any]:
+    """One-off repair for runs stored before the framing judge existed; call until nothing is judged."""
+    try:
+        return await rejudge_unjudged_framing(limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post(
