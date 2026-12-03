@@ -157,7 +157,11 @@ export const api = {
   getBrand: () => req<BrandProfile>("/api/brand"),
   saveBrand: (payload: BrandProfile) =>
     req<BrandProfile>("/api/brand", { method: "PUT", body: JSON.stringify(payload) }),
-  loadDemo: () => req<{ status: string; brand: BrandProfile }>("/api/demo/load", { method: "POST" }),
+  loadDemo: (replaceExisting = false) =>
+    req<{ status: string; brand: BrandProfile }>(
+      `/api/demo/load${replaceExisting ? "?replace_existing=true" : ""}`,
+      { method: "POST" }
+    ),
 
   getPrompts: () => req<PromptsMatrixResponse>("/api/prompts"),
   addPrompt: (payload: { prompt_text: string; intent_type: string; seed_query?: string }) =>

@@ -71,11 +71,35 @@ export function App() {
   });
 
   const demoMutation = useMutation({
-    mutationFn: api.loadDemo,
+    mutationFn: (replaceExisting: boolean) => api.loadDemo(replaceExisting),
     onSuccess: () => {
       qc.invalidateQueries();
     },
+    onError: (err: Error) => window.alert(err.message),
   });
+
+  // Loading the demo wipes the whole workspace, so a project with data needs explicit confirmation
+  const loadDemo = () => {
+    const hasData =
+      !status ||
+      status.prompt_count > 0 ||
+      status.gsc_row_count > 0 ||
+      (status.annotation_count ?? 0) > 0;
+    if (!hasData) {
+      demoMutation.mutate(false);
+      return;
+    }
+    const confirmed = window.confirm(
+      "Replace this project with the demo?\n\n" +
+        `This permanently deletes ${(status?.prompt_count ?? 0).toLocaleString()} prompts and their runs, ` +
+        `${(status?.gsc_row_count ?? 0).toLocaleString()} Search Console rows, ` +
+        `${(status?.annotation_count ?? 0).toLocaleString()} human grades and all calibration versions, ` +
+        "and overwrites the brand profile. It cannot be undone."
+    );
+    if (confirmed) {
+      demoMutation.mutate(true);
+    }
+  };
 
   if (authLoading) {
     return (
@@ -234,7 +258,7 @@ export function App() {
             </button>
             <button
               disabled={demoMutation.isPending}
-              onClick={() => demoMutation.mutate()}
+              onClick={loadDemo}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 font-medium"
             >
               <Database className="w-3.5 h-3.5" />
@@ -287,7 +311,7 @@ export function App() {
                 Configure Brand
               </button>
               <button
-                onClick={() => demoMutation.mutate()}
+                onClick={loadDemo}
                 className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white"
               >
                 Load Demo Project

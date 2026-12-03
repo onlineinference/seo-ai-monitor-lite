@@ -315,7 +315,22 @@ async def update_brand(payload: BrandPayload) -> dict[str, Any]:
 
 
 @app.post("/api/demo/load", dependencies=[Depends(verify_passcode)])
-async def load_demo() -> dict[str, Any]:
+async def load_demo(replace_existing: bool = False) -> dict[str, Any]:
+    # Loading the demo deletes every prompt, run, GSC row, grade and calibration version,
+    # so an existing project is only overwritten when the caller asks for that explicitly.
+    with get_conn() as conn:
+        prompt_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM prompts").fetchone()["cnt"]
+        gsc_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM gsc_rows").fetchone()["cnt"]
+        ann_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM human_annotations").fetchone()["cnt"]
+    if (prompt_cnt or gsc_cnt or ann_cnt) and not replace_existing:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This project already has data ({prompt_cnt:,} prompts, {gsc_cnt:,} Search Console rows, "
+                f"{ann_cnt:,} human grades). Loading the demo would delete all of it. "
+                "Pass replace_existing=true to confirm."
+            ),
+        )
     res = load_demo_project()
     await ensure_semantic_embeddings()
     return res

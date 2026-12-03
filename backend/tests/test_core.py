@@ -331,6 +331,37 @@ async def test_end_to_end_demo_weighted_position_and_cannibalization(
 
 
 @pytest.mark.asyncio
+async def test_demo_load_refuses_to_overwrite_an_existing_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "demo_guard.db"))
+    monkeypatch.setattr(settings, "railway_environment", "")
+    monkeypatch.setattr(settings, "app_password", "")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "serpapi_key", "")
+
+    def _prompt_texts() -> list[str]:
+        with get_conn() as conn:
+            return [str(r["prompt_text"]) for r in conn.execute("SELECT prompt_text FROM prompts")]
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with get_conn() as conn:
+                conn.execute("INSERT INTO prompts (prompt_text) VALUES ('my real tracked prompt')")
+
+            blocked = await client.post("/api/demo/load")
+            assert blocked.status_code == 409
+            assert "1 prompts" in blocked.json()["detail"]
+            assert _prompt_texts() == ["my real tracked prompt"]
+
+            replaced = await client.post("/api/demo/load?replace_existing=true")
+            assert replaced.status_code == 200
+            assert "my real tracked prompt" not in _prompt_texts()
+
+
+@pytest.mark.asyncio
 async def test_mcp_streamable_http_auth_and_tool_calls_without_redirect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
