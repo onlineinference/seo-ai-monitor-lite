@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpRight,
   CheckCircle2,
@@ -273,10 +273,20 @@ export function KeywordBridgeTab({
     },
   });
 
-  const { data, isLoading } = useQuery({
-    queryKey: ["bridge", search, onlyConnectedQueries],
-    queryFn: () => api.getBridge(search || undefined, onlyConnectedQueries),
+  // The filter runs on the server. Wait for a pause in typing before asking, and keep the
+  // previous result on screen meanwhile so the search box is not unmounted mid-word.
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const { data, isLoading, isPlaceholderData } = useQuery({
+    queryKey: ["bridge", debouncedSearch, onlyConnectedQueries],
+    queryFn: () => api.getBridge(debouncedSearch || undefined, onlyConnectedQueries),
+    placeholderData: keepPreviousData,
   });
+  const isSearching = isPlaceholderData || search.trim() !== debouncedSearch;
 
   const enrichMut = useMutation({
     mutationFn: (query: string) => api.enrichKeyword(query),
@@ -344,7 +354,11 @@ export function KeywordBridgeTab({
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
+              {isSearching ? (
+                <Loader2 className="w-3.5 h-3.5 text-indigo-400 absolute left-2.5 top-2 animate-spin" />
+              ) : (
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
+              )}
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
