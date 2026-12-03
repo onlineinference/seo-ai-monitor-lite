@@ -158,6 +158,15 @@ CREATE TABLE IF NOT EXISTS calibration_versions (
     is_active INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Evaluation settings shared by every calibration version (pinned canary prompts, Weave
+-- dataset refs). They live here so that a calibration_versions row is never edited after
+-- it is created, apart from the is_active flag.
+CREATE TABLE IF NOT EXISTS app_state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -303,6 +312,45 @@ def save_brand_profile(payload: dict[str, Any]) -> dict[str, Any]:
     return get_brand_profile()
 
 
+def get_app_state(key: str, fallback: Any = None) -> Any:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value_json FROM app_state WHERE key = ?", (key,)).fetchone()
+    return jloads(row["value_json"], fallback) if row else fallback
+
+
+def set_app_state(key: str, value: Any) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO app_state (key, value_json, updated_at) VALUES (?, ?, datetime('now'))
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')
+            """,
+            (key, json.dumps(value)),
+        )
+
+
+def get_domain_overrides() -> dict[str, str]:
+    """Human domain-category corrections, read from the grades that carry them.
+
+    A correction is a statement by the grader about one domain, not a learned setting, so it
+    applies as soon as the grade is saved, stops applying when the grade is undone, and is the
+    same under every calibration version. The most recent grade wins for a given domain.
+    """
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT domain_override_json FROM human_annotations
+            WHERE domain_override_json NOT IN ('', '{}')
+            ORDER BY updated_at ASC, id ASC
+            """
+        ).fetchall()
+    merged: dict[str, str] = {}
+    for r in rows:
+        for dom, cat in jloads(r["domain_override_json"], {}).items():
+            merged[str(dom)] = str(cat)
+    return merged
+
+
 def _serialize_calibration_row(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "version_id": int(row["version_id"]),
@@ -310,7 +358,9 @@ def _serialize_calibration_row(row: sqlite3.Row) -> dict[str, Any]:
         "min_embedding_score": float(row["min_embedding_score"]),
         "min_token_score": float(row["min_token_score"]),
         "embedding_veto_floor": float(row["embedding_veto_floor"]),
-        "domain_overrides": jloads(row["domain_overrides_json"], {}),
+        # Record of the corrections in force when this version was created. Live behaviour
+        # comes from get_domain_overrides(), never from this snapshot.
+        "domain_overrides_at_creation": jloads(row["domain_overrides_json"], {}),
         "framing_few_shots": jloads(row["framing_few_shots_json"], []),
         "canary_prompt_ids": jloads(row["canary_prompt_ids_json"], []),
         "cohort_dataset_refs": jloads(row["cohort_dataset_refs_json"], {}),

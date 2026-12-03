@@ -590,7 +590,7 @@ class _GscMatchIndex:
             if ann.get("bridge_verdict") == "wrong_intent" and k.startswith("bridge:") and "::" in k:
                 s_part, c_part = k[7:].split("::", 1)
                 self.suppressed_by_src.setdefault(s_part, set()).add(c_part)
-        self._memo: dict[tuple[str, float, float, float], dict[str, Any] | None] = {}
+        self._memo: dict[tuple[str, float, float, float, bool], dict[str, Any] | None] = {}
 
     def match(
         self,
@@ -599,7 +599,14 @@ class _GscMatchIndex:
         min_token_score: float | None = None,
         min_embedding_score: float | None = None,
         embedding_veto_floor: float | None = None,
+        ignore_blocklist: bool = False,
     ) -> dict[str, Any] | None:
+        """Returns the best GSC query for target_text, or None.
+
+        ignore_blocklist=True skips the pairs a human graded wrong_intent. Calibration uses it
+        to measure what the thresholds decide on their own, since a blocked pair would
+        otherwise look correctly rejected under every threshold.
+        """
         if not target_text.strip() or not self.gsc_queries:
             return None
         norm = target_text.strip().lower()
@@ -607,11 +614,11 @@ class _GscMatchIndex:
         eff_emb = self.default_min_emb if min_embedding_score is None else min_embedding_score
         eff_veto = self.default_veto_floor if embedding_veto_floor is None else embedding_veto_floor
 
-        memo_key = (norm, eff_tok, eff_emb, eff_veto)
+        memo_key = (norm, eff_tok, eff_emb, eff_veto, ignore_blocklist)
         if memo_key in self._memo:
             return self._memo[memo_key]
 
-        blocked_cands = self.suppressed_by_src.get(norm)
+        blocked_cands = None if ignore_blocklist else self.suppressed_by_src.get(norm)
         exact = self.exact_map.get(norm)
         if exact is not None:
             if not blocked_cands or exact["normalized_query"] not in blocked_cands:
@@ -718,6 +725,87 @@ class _GscMatchIndex:
             return res
         self._memo[memo_key] = None
         return None
+
+
+def build_bridge_matcher() -> _GscMatchIndex:
+    """The production matcher over the current GSC queries and stored embeddings."""
+    return _GscMatchIndex(_load_aggregated_gsc_queries(), _load_embedding_vectors())
+
+
+def predict_bridge_link(
+    matcher: _GscMatchIndex,
+    source_text: str,
+    candidate_query: str,
+    *,
+    min_embedding_score: float,
+    min_token_score: float,
+    embedding_veto_floor: float,
+) -> dict[str, Any]:
+    """Whether the production matcher links source_text to candidate_query under these thresholds.
+
+    This is the decision a human grade is compared against: the matcher picks one best GSC
+    query per source, so the pair counts as accepted only when that pick is the candidate.
+    Human wrong_intent blocks are ignored so the thresholds are judged on their own.
+    """
+    best = matcher.match(
+        source_text,
+        min_embedding_score=min_embedding_score,
+        min_token_score=min_token_score,
+        embedding_veto_floor=embedding_veto_floor,
+        ignore_blocklist=True,
+    )
+    cand_norm = candidate_query.strip().lower()
+    return {
+        "accepted": best is not None and best["normalized_query"] == cand_norm,
+        "matched_query": best["normalized_query"] if best else None,
+        "match_method": best["match_method"] if best else "none",
+        "score": float(best["similarity"]) if best else 0.0,
+    }
+
+
+def count_fanout_links(
+    matcher: _GscMatchIndex,
+    *,
+    min_embedding_score: float,
+    min_token_score: float,
+    embedding_veto_floor: float,
+) -> dict[str, int]:
+    """How many distinct fan-out queries from the latest runs get linked to a GSC query.
+
+    Lets a calibration run report what a threshold change does to the whole bridge, beyond
+    the handful of graded pairs.
+    """
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT pr.fanout_queries_json
+            FROM prompt_runs pr
+            JOIN (
+                SELECT prompt_id, surface, MAX(id) AS max_id
+                FROM prompt_runs
+                GROUP BY prompt_id, surface
+            ) latest ON latest.max_id = pr.id
+            WHERE pr.fanout_queries_json != '[]'
+            """
+        ).fetchall()
+    fanouts = {
+        str(fq).strip().lower()
+        for r in rows
+        for fq in jloads(r["fanout_queries_json"], [])
+        if str(fq or "").strip()
+    }
+    linked = sum(
+        1
+        for fq in fanouts
+        if matcher.match(
+            fq,
+            min_embedding_score=min_embedding_score,
+            min_token_score=min_token_score,
+            embedding_veto_floor=embedding_veto_floor,
+        )
+        is not None
+    )
+    return {"fanouts": len(fanouts), "linked": linked}
 
 
 def match_text_to_gsc(

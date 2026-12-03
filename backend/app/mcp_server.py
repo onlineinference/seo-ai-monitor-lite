@@ -330,7 +330,7 @@ async def run_weave_calibration(force_promote: bool = False) -> dict[str, Any]:
 
 @mcp.tool()
 async def rollback_weave_calibration(version_id: int) -> dict[str, Any]:
-    """Instantly roll back live bridge thresholds, domain overrides, and framing few-shot rubric to a previous calibration version (e.g. 0 for factory baseline)."""
+    """Instantly roll back the learned settings (bridge thresholds and framing few-shot rubric) to a previous calibration version (e.g. 0 for factory baseline). Individual human corrections such as blocked matches and domain categories stay until that grade is undone."""
     return activate_calibration_version(version_id)
 
 

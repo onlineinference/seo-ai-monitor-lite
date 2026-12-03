@@ -346,7 +346,7 @@ export function OpportunitiesSyncTab({
             <div className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2">
               <div className="text-[10px] uppercase text-slate-500">Domain Overrides</div>
               <div className="font-mono font-semibold text-emerald-300 mt-0.5">
-                {Object.keys(weaveState.active_calibration.domain_overrides || {}).length} active
+                {Object.keys(weaveState.domain_overrides || {}).length} active
               </div>
             </div>
             <div className="rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2">
@@ -446,7 +446,7 @@ export function OpportunitiesSyncTab({
                         ({summary.rated_surface_count} graded
                         {summary.holdout_agreement_after !== null && summary.holdout_agreement_after !== undefined
                           ? ` · Holdout ${Math.round(summary.holdout_agreement_after * 100)}%`
-                          : ""}
+                          : " · scored on the same grades it learned from; a holdout starts at 6"}
                         )
                       </span>
                     </div>
@@ -457,27 +457,45 @@ export function OpportunitiesSyncTab({
 
                 <div className="rounded bg-slate-900/80 border border-slate-800 p-2.5">
                   <div className="text-[10px] uppercase text-slate-400">GSC Bridge Match F1</div>
-                  {summary.rated_bridge_count > 0 ? (
+                  {summary.rated_bridge_count > 0 && summary.bridge_sweep_skipped_reason ? (
+                    <div className="mt-1 text-slate-400">{summary.bridge_sweep_skipped_reason}</div>
+                  ) : summary.rated_bridge_count > 0 ? (
                     <div className="mt-1 font-mono text-slate-200">
                       {(summary.bridge_f1_before ?? 0).toFixed(2)} &rarr;{" "}
                       <strong className="text-emerald-300">
                         {(summary.bridge_f1_after ?? 0).toFixed(2)}
                       </strong>{" "}
                       <span className="text-[10px] text-slate-400">
-                        ({summary.rated_bridge_count} graded)
+                        ({summary.rated_bridge_count} graded
+                        {summary.bridge_holdout_count
+                          ? ` · scored on ${summary.bridge_holdout_count} held out`
+                          : ""}
+                        )
                       </span>
                     </div>
                   ) : (
                     <div className="mt-1 text-slate-500">No bridge grades yet</div>
                   )}
+                  {summary.fanout_total > 0 && (
+                    <div className="mt-1 text-[10px] text-slate-400 font-mono">
+                      Fan-outs linked to a GSC query: {summary.fanout_links_before.toLocaleString()} &rarr;{" "}
+                      {summary.fanout_links_after.toLocaleString()} of {summary.fanout_total.toLocaleString()}
+                    </div>
+                  )}
                 </div>
 
                 <div className="rounded bg-slate-900/80 border border-slate-800 p-2.5">
                   <div className="text-[10px] uppercase text-slate-400">12-Prompt Canary Flips</div>
-                  <div className="mt-1 font-mono text-slate-200">
-                    {(summary.canary_flips || []).length} surface run(s) flipped across{" "}
-                    {summary.canary_prompt_count ?? 12} Canary prompts
-                  </div>
+                  {summary.canary_judge_changed === false ? (
+                    <div className="mt-1 text-slate-400">
+                      Framing judge unchanged, so no Canary runs were re-judged
+                    </div>
+                  ) : (
+                    <div className="mt-1 font-mono text-slate-200">
+                      {(summary.canary_flips || []).length} surface run(s) flipped across{" "}
+                      {summary.canary_prompt_count ?? 12} Canary prompts
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -486,7 +504,12 @@ export function OpportunitiesSyncTab({
                   <div className="flex items-center gap-1.5">
                     <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
                     <span>
-                      <strong>Regression Gate Held Promotion:</strong> Composite Holdout + Bridge F1 dipped below active baseline.
+                      <strong>Regression Gate Held Promotion:</strong>{" "}
+                      {summary.bridge_regressed && summary.surface_regressed
+                        ? "Framing agreement and bridge F1 both fell below the active baseline."
+                        : summary.bridge_regressed
+                        ? "Bridge F1 on the held-out grades fell below the active baseline."
+                        : "Framing agreement fell below the active baseline."}
                     </span>
                   </div>
                   <button
@@ -529,9 +552,8 @@ export function OpportunitiesSyncTab({
                       )}
                     </div>
                     <div className="text-[10px] text-slate-500 font-mono">
-                      emb &ge; {v.min_embedding_score} · tok &ge; {v.min_token_score} ·{" "}
-                      {Object.keys(v.domain_overrides || {}).length} dom ·{" "}
-                      {(v.framing_few_shots || []).length} shots
+                      emb &ge; {v.min_embedding_score} · tok &ge; {v.min_token_score} · veto &lt;{" "}
+                      {v.embedding_veto_floor} · {(v.framing_few_shots || []).length} shots
                     </div>
                   </div>
                   {!v.is_active && (

@@ -651,6 +651,155 @@ async def test_weave_human_feedback_wrong_intent_suppression_calibration_and_rol
             assert any(fd["fanout_query"] == fanout_txt for fd in audit_restored["fanout_details"])
 
 
+@pytest.mark.asyncio
+async def test_calibration_scores_real_matcher_on_holdout_and_never_edits_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from app.bridge import build_bridge_matcher, predict_bridge_link
+    from app.scorer import classify_domain_category
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "holdout.db"))
+    monkeypatch.setattr(settings, "railway_environment", "")
+    monkeypatch.setattr(settings, "app_password", "")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "wandb_api_key", "")
+
+    # Six pairs a human will call same_intent (token score 0.86) and six they will call
+    # wrong_intent (token score 0.67): the factory token threshold of 0.48 links all twelve,
+    # and only 0.68 separates them. Each pair has its own vocabulary so nothing cross-matches.
+    same_pairs = [(f"sa{i} sb{i} sc{i} sd{i}", f"sa{i} sb{i} sc{i}") for i in range(6)]
+    wrong_pairs = [(f"wa{i} wb{i} wc{i} wd{i} we{i}", f"wa{i} wb{i}") for i in range(6)]
+
+    def _version_row(version_id: int) -> dict[str, object]:
+        with get_conn() as conn:
+            row = dict(
+                conn.execute(
+                    "SELECT * FROM calibration_versions WHERE version_id = ?", (version_id,)
+                ).fetchone()
+            )
+        row.pop("is_active")  # the only column allowed to change after creation
+        return row
+
+    def _stored_citation_category() -> str:
+        with get_conn() as conn:
+            row = conn.execute("SELECT citations_json FROM prompt_runs").fetchone()
+        return str(json.loads(row["citations_json"])[0].get("category"))
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with get_conn() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO gsc_rows (date, query, normalized_query, page_url, canonical_url, impressions, position)
+                    VALUES ('2026-11-01', ?, ?, 'https://example.com/p', 'https://example.com/p', 100, 3.0)
+                    """,
+                    [(q, q) for _, q in same_pairs + wrong_pairs],
+                )
+                conn.execute("INSERT INTO prompts (prompt_text) VALUES ('best widget makers')")
+                conn.execute(
+                    """
+                    INSERT INTO prompt_runs (prompt_id, surface, raw_markdown, brand_mentioned, framing, citations_json)
+                    VALUES (1, 'chatgpt', 'My Brand makes widgets. Compare at rival-widgets.io.', 1, 'neutral_mention', ?)
+                    """,
+                    (json.dumps([{"url": "https://rival-widgets.io/compare", "title": "Rival"}]),),
+                )
+                run_id = int(conn.execute("SELECT id FROM prompt_runs").fetchone()["id"])
+            v0_at_start = _version_row(0)
+
+            async def _grade(pair: tuple[str, str], verdict: str) -> None:
+                res = await client.post(
+                    "/api/weave/feedback",
+                    json={
+                        "target_type": "bridge_match",
+                        "source_text": pair[0],
+                        "source_kind": "fanout",
+                        "matched_gsc_query": pair[1],
+                        "match_method": "token",
+                        "bridge_verdict": verdict,
+                    },
+                )
+                assert res.status_code == 200
+
+            # 1. Pinning the canary set and saving a domain correction leave the version row alone
+            state = (await client.get("/api/weave/state")).json()
+            assert state["canary_prompt_ids"] == [1]
+            surf = await client.post(
+                "/api/weave/feedback",
+                json={
+                    "target_type": "surface_run",
+                    "prompt_run_id": run_id,
+                    "human_framing": "viable_alternative",
+                    "domain_override_domain": "rival-widgets.io",
+                    "domain_override_category": "competitor",
+                },
+            )
+            assert surf.status_code == 200
+            surf_ann_id = surf.json()["id"]
+            assert _version_row(0) == v0_at_start
+            assert (await client.get("/api/weave/state")).json()["domain_overrides"] == {
+                "rival-widgets.io": "competitor"
+            }
+            assert classify_domain_category("rival-widgets.io", "example.com", set()) == "competitor"
+            assert _stored_citation_category() == "competitor"
+
+            # 2. Two bridge grades are too few to move a site-wide threshold
+            await _grade(same_pairs[0], "same_intent")
+            await _grade(wrong_pairs[0], "wrong_intent")
+            first = (await client.post("/api/weave/calibrate", json={})).json()
+            assert first["new_version_id"] == 1
+            assert "12" in first["eval_summary"]["bridge_sweep_skipped_reason"]
+            assert first["eval_summary"]["bridge_thresholds_after"] == [0.78, 0.48, 0.70]
+            assert first["active_calibration"]["min_token_score"] == 0.48
+            v1_at_creation = _version_row(1)
+
+            # A blocked pair is hidden in the app, but calibration still scores the matcher's own decision
+            matcher = build_bridge_matcher()
+            assert matcher.match(wrong_pairs[0][0]) is None
+            own_decision = predict_bridge_link(
+                matcher,
+                *wrong_pairs[0],
+                min_embedding_score=0.78,
+                min_token_score=0.48,
+                embedding_veto_floor=0.70,
+            )
+            assert own_decision["accepted"] is True
+
+            # 3. With 6 + 6 grades, thresholds are tuned on half and scored on the other half
+            for pair in same_pairs[1:]:
+                await _grade(pair, "same_intent")
+            for pair in wrong_pairs[1:]:
+                await _grade(pair, "wrong_intent")
+            second = (await client.post("/api/weave/calibrate", json={})).json()
+            summary = second["eval_summary"]
+            assert second["new_version_id"] == 2 and second["promoted"] is True
+            assert summary["bridge_sweep_skipped_reason"] == ""
+            assert (summary["bridge_tuning_count"], summary["bridge_holdout_count"]) == (6, 6)
+            # Only the token threshold had a reason to move; the other two stay where they were
+            assert summary["bridge_thresholds_after"] == [0.78, 0.68, 0.70]
+            assert summary["bridge_f1_before"] == pytest.approx(0.6667, abs=1e-3)
+            assert summary["bridge_f1_after"] == 1.0
+            # The framing few-shots did not change between v1 and v2, so no canary re-judging
+            assert summary["canary_judge_changed"] is False
+
+            # 4. Earlier versions are byte-for-byte what they were when created
+            assert _version_row(0) == v0_at_start
+            assert _version_row(1) == v1_at_creation
+
+            # 5. Rollback restores the learned settings; human corrections stay until undone
+            rolled = (await client.post("/api/weave/rollback/0")).json()
+            assert rolled["min_token_score"] == 0.48
+            assert classify_domain_category("rival-widgets.io", "example.com", set()) == "competitor"
+            assert build_bridge_matcher().match(wrong_pairs[0][0]) is None
+
+            assert (await client.delete(f"/api/weave/feedback/{surf_ann_id}")).status_code == 200
+            assert classify_domain_category("rival-widgets.io", "example.com", set()) == "editorial"
+            assert _stored_citation_category() == "editorial"
+
+
 def test_gsc_match_index_deterministic_idf_and_impressions_tiebreak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

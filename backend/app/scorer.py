@@ -107,10 +107,10 @@ def classify_domain_category(
     if domain_overrides is None:
         try:
             from app.config import get_settings
-            from app.db import get_active_calibration
+            from app.db import get_domain_overrides
 
             if get_settings().resolved_sqlite_path().exists():
-                domain_overrides = get_active_calibration().get("domain_overrides") or {}
+                domain_overrides = get_domain_overrides()
         except Exception:
             domain_overrides = {}
     if domain_overrides:
@@ -170,9 +170,9 @@ def score_surface_response(
     """Deterministic brand mention, explicit list rank vs. mention order, citation category, and organic rank."""
     if domain_overrides is None:
         try:
-            from app.db import get_active_calibration
+            from app.db import get_domain_overrides
 
-            domain_overrides = get_active_calibration().get("domain_overrides") or {}
+            domain_overrides = get_domain_overrides()
         except Exception:
             domain_overrides = {}
     owned_domain = extract_domain(brand.get("domain", ""))

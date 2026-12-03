@@ -14,10 +14,13 @@ from weave.flow.annotation_spec import AnnotationSpec
 from app.config import get_settings, redact_secrets
 from app.db import (
     get_active_calibration,
+    get_app_state,
     get_brand_profile,
     get_conn,
+    get_domain_overrides,
     jloads,
     list_calibration_versions,
+    set_app_state,
 )
 from app.scorer import score_surface_response
 
@@ -339,7 +342,7 @@ async def execute_surface_judgment(
         "organic_top10": organic_top10,
         "brand": brand,
         "calibration_version": int(active_cal["version_id"]),
-        "domain_overrides": active_cal.get("domain_overrides") or {},
+        "domain_overrides": get_domain_overrides(),
         "framing_few_shots": active_cal.get("framing_few_shots") or [],
     }
 
@@ -369,38 +372,6 @@ async def execute_surface_judgment(
 # ============================================================================
 # COARSE JUDGED OP #2: Search Console Bridge Match Decision
 # ============================================================================
-def evaluate_bridge_pair_with_thresholds(
-    *,
-    token_similarity: float,
-    embedding_cosine: float | None,
-    is_exact: bool,
-    min_embedding_score: float,
-    min_token_score: float,
-    embedding_veto_floor: float,
-) -> dict[str, Any]:
-    if is_exact:
-        return {"accepted": True, "match_method": "exact", "score": 1.0}
-
-    best_score = 0.0
-    best_method = "none"
-
-    if token_similarity >= min_token_score:
-        vetoed = embedding_cosine is not None and embedding_cosine < embedding_veto_floor
-        if not vetoed:
-            best_score = round(token_similarity, 4)
-            best_method = "token"
-
-    if embedding_cosine is not None and embedding_cosine >= min_embedding_score and embedding_cosine > best_score:
-        best_score = round(embedding_cosine, 4)
-        best_method = "embedding"
-
-    return {
-        "accepted": best_score > 0.0,
-        "match_method": best_method,
-        "score": round(best_score, 3),
-    }
-
-
 @weave.op(
     name="seo_monitor.match_search_bridge",
     call_display_name=_bridge_call_display,
@@ -411,6 +382,8 @@ def match_search_bridge(
     source_kind: str,
     candidate_gsc_query: str,
     top_page: str,
+    match_method: str,
+    similarity: float,
     token_similarity: float,
     embedding_cosine: float | None,
     calibration_version: int = 0,
@@ -418,18 +391,17 @@ def match_search_bridge(
     min_token_score: float = 0.48,
     embedding_veto_floor: float = 0.70,
 ) -> dict[str, Any]:
-    res = evaluate_bridge_pair_with_thresholds(
-        token_similarity=token_similarity,
-        embedding_cosine=embedding_cosine,
-        is_exact=source_text.strip().lower() == candidate_gsc_query.strip().lower(),
-        min_embedding_score=min_embedding_score,
-        min_token_score=min_token_score,
-        embedding_veto_floor=embedding_veto_floor,
-    )
+    """Records one link the production matcher made, so a human can grade it in Weave.
+
+    The decision itself is taken by bridge._GscMatchIndex.match. This op only logs that
+    decision with the scores and thresholds behind it; it must not re-derive it, or the
+    trace could disagree with what the app actually showed.
+    """
     return {
-        **res,
         "candidate_gsc_query": candidate_gsc_query,
         "top_page": top_page,
+        "match_method": match_method,
+        "score": round(similarity, 3),
         "token_similarity": round(token_similarity, 4),
         "embedding_cosine": round(embedding_cosine, 4) if embedding_cosine is not None else None,
         "calibration_version": calibration_version,
@@ -484,6 +456,8 @@ def ensure_bridge_trace_logged(
                 source_kind=source_kind,
                 candidate_gsc_query=candidate_gsc_query,
                 top_page=top_page,
+                match_method=match_method,
+                similarity=similarity,
                 token_similarity=token_similarity,
                 embedding_cosine=embedding_cosine,
                 calibration_version=ver,
@@ -719,15 +693,12 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                     note,
                 ),
             )
-            if clean_dom_ov:
-                merged_ov = {**(cal.get("domain_overrides") or {}), **clean_dom_ov}
-                conn.execute(
-                    "UPDATE calibration_versions SET domain_overrides_json = ? WHERE version_id = ?",
-                    (json.dumps(merged_ov), int(cal["version_id"])),
-                )
 
-        if clean_dom_ov:
-            _refresh_stored_citation_categories({**(cal.get("domain_overrides") or {}), **clean_dom_ov})
+        # The correction is live from the saved grade onwards (see get_domain_overrides);
+        # the calibration version row is deliberately left untouched.
+        had_dom_ov = bool(existing and jloads(existing["domain_override_json"], {}))
+        if clean_dom_ov or had_dom_ov:
+            _refresh_stored_citation_categories(get_domain_overrides())
 
         out_surf = get_annotation_by_key(f"run:{run_id}") or {}
         out_surf["weave_trace_url"] = weave_trace_url
@@ -841,22 +812,12 @@ def undo_human_feedback(annotation_id: int) -> dict[str, Any]:
         except Exception as exc:
             logger.debug("Weave feedback purge skipped: %s", redact_secrets(exc))
 
-    cal = get_active_calibration()
-    updated_overrides: dict[str, str] | None = None
     with get_conn() as conn:
         conn.execute("DELETE FROM human_annotations WHERE id = ?", (annotation_id,))
-        if dom_ov:
-            cur_ov = dict(cal.get("domain_overrides") or {})
-            for k in dom_ov:
-                cur_ov.pop(k, None)
-            updated_overrides = cur_ov
-            conn.execute(
-                "UPDATE calibration_versions SET domain_overrides_json = ? WHERE version_id = ?",
-                (json.dumps(cur_ov), int(cal["version_id"])),
-            )
 
-    if updated_overrides is not None:
-        _refresh_stored_citation_categories(updated_overrides)
+    # Removing the grade removes its domain correction; re-categorize stored citations to match
+    if dom_ov:
+        _refresh_stored_citation_categories(get_domain_overrides())
 
     return {
         "deleted_id": annotation_id,
@@ -1060,13 +1021,22 @@ def sync_annotations_from_weave() -> dict[str, int]:
 # CANARY COMPARISON SET + META-EVALUATION CALIBRATION + ROLLBACK
 # ============================================================================
 def ensure_canary_prompt_ids(size: int = 12) -> list[int]:
-    """Pins a balanced 12-prompt Canary slice across Cited, Mention-Only, Omitted, and Fan-Out prompts."""
-    cal = get_active_calibration()
-    existing_ids = [int(x) for x in (cal.get("canary_prompt_ids") or []) if int(x) > 0]
+    """Pins a balanced 12-prompt Canary slice across Cited, Mention-Only, Omitted, and Fan-Out prompts.
+
+    The pin is stored once for the whole app, not per calibration version, so every version is
+    compared on the same prompts and no version row is edited after creation.
+    """
+    pinned = get_app_state("canary_prompt_ids")
+    if pinned is None:
+        # Databases from before app_state kept the pin on the active version row
+        pinned = get_active_calibration().get("canary_prompt_ids") or []
+    existing_ids = [int(x) for x in pinned if int(x) > 0]
     with get_conn() as conn:
         valid_ids = {int(r["id"]) for r in conn.execute("SELECT id FROM prompts").fetchall()}
         kept = [pid for pid in existing_ids if pid in valid_ids]
         if len(kept) >= min(size, len(valid_ids)) and kept:
+            if get_app_state("canary_prompt_ids") != kept[:size]:
+                set_app_state("canary_prompt_ids", kept[:size])
             return kept[:size]
 
         rows = conn.execute(
@@ -1101,11 +1071,8 @@ def ensure_canary_prompt_ids(size: int = 12) -> list[int]:
         if pid not in picked:
             picked.append(pid)
 
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE calibration_versions SET canary_prompt_ids_json = ? WHERE version_id = ?",
-            (json.dumps(picked), int(cal["version_id"])),
-        )
+    if picked:
+        set_app_state("canary_prompt_ids", picked)
     return picked
 
 
@@ -1139,8 +1106,24 @@ class SurfaceScorerCandidateModel(weave.Model):
         )
 
 
+# Bridge thresholds are only re-tuned once there are enough graded pairs to tune on one half
+# and score on the other. Below this, a single grade could swing a site-wide setting.
+MIN_BRIDGE_LABELS_FOR_SWEEP = 12
+MIN_BRIDGE_LABELS_PER_VERDICT = 3
+BRIDGE_THRESHOLD_GRID: tuple[tuple[float, float, float], ...] = tuple(
+    (emb, tok, veto)
+    for emb in (0.74, 0.78, 0.81, 0.84)
+    for tok in (0.45, 0.48, 0.54, 0.60, 0.68)
+    for veto in (0.66, 0.70, 0.74, 0.78)
+)
+
+# Held for the duration of one calibration run so that the Weave evaluation and the threshold
+# sweep score the same production matcher instance (a weave.Model field cannot hold it).
+_calibration_matcher: Any = None
+
+
 class BridgeMatcherCandidateModel(weave.Model):
-    """Wraps candidate Bridge Thresholds as a weave.Model for Weave Evaluations."""
+    """Runs the production bridge matcher under candidate thresholds for Weave Evaluations."""
 
     version_label: str
     min_embedding_score: float = 0.78
@@ -1148,17 +1131,14 @@ class BridgeMatcherCandidateModel(weave.Model):
     embedding_veto_floor: float = 0.70
 
     @weave.op()
-    def predict(
-        self,
-        source_text: str,
-        candidate_query: str,
-        token_similarity: float,
-        embedding_cosine: float | None,
-    ) -> dict[str, Any]:
-        return evaluate_bridge_pair_with_thresholds(
-            token_similarity=token_similarity,
-            embedding_cosine=embedding_cosine,
-            is_exact=source_text.strip().lower() == candidate_query.strip().lower(),
+    def predict(self, source_text: str, candidate_query: str) -> dict[str, Any]:
+        from app.bridge import build_bridge_matcher, predict_bridge_link
+
+        matcher = _calibration_matcher or build_bridge_matcher()
+        return predict_bridge_link(
+            matcher,
+            source_text,
+            candidate_query,
             min_embedding_score=self.min_embedding_score,
             min_token_score=self.min_token_score,
             embedding_veto_floor=self.embedding_veto_floor,
@@ -1183,91 +1163,104 @@ def surface_human_agreement_scorer(
 @weave.op()
 def bridge_human_agreement_scorer(
     human_verdict: str,
+    is_holdout: bool,
     output: dict[str, Any],
 ) -> dict[str, Any]:
     if human_verdict == "related_but_broad":
         return {}
     expected_accept = human_verdict == "same_intent"
     actual_accept = bool(output.get("accepted"))
-    return {
+    res: dict[str, Any] = {
         "bridge_decision_agreement": actual_accept == expected_accept,
         "true_positive": expected_accept and actual_accept,
         "false_positive": (not expected_accept) and actual_accept,
         "false_negative": expected_accept and (not actual_accept),
     }
+    if is_holdout:
+        res["holdout_bridge_decision_agreement"] = actual_accept == expected_accept
+    return res
+
+
+BridgeThresholds = tuple[float, float, float]  # (min_embedding, min_token, veto_floor)
+
+
+def _split_bridge_labels(
+    rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Splits graded pairs into (tuning, holdout) halves, balanced within each verdict.
+
+    Pairs are ordered by a hash of their key and dealt out alternately, so the split does not
+    depend on grading order and both halves see same_intent and wrong_intent examples.
+    """
+    tuning: list[dict[str, Any]] = []
+    holdout: list[dict[str, Any]] = []
+    for verdict in ("same_intent", "wrong_intent"):
+        group = sorted(
+            (r for r in rows if r["human_verdict"] == verdict),
+            key=lambda r: hashlib.sha1(
+                make_bridge_target_key(r["source_text"], r["candidate_query"]).encode("utf-8")
+            ).hexdigest(),
+        )
+        for pos, r in enumerate(group):
+            (holdout if pos % 2 == 1 else tuning).append(r)
+    return tuning, holdout
+
+
+def _bridge_label_metrics(
+    rows: list[dict[str, Any]],
+    thresholds: BridgeThresholds,
+    matcher: Any,
+) -> dict[str, float]:
+    """Agreement between the production matcher and human same/wrong-intent grades."""
+    from app.bridge import predict_bridge_link
+
+    tp = fp = fn = tn = 0
+    for r in rows:
+        pred = predict_bridge_link(
+            matcher,
+            r["source_text"],
+            r["candidate_query"],
+            min_embedding_score=thresholds[0],
+            min_token_score=thresholds[1],
+            embedding_veto_floor=thresholds[2],
+        )["accepted"]
+        truth = r["human_verdict"] == "same_intent"
+        if pred and truth:
+            tp += 1
+        elif pred and not truth:
+            fp += 1
+        elif truth:
+            fn += 1
+        else:
+            tn += 1
+    prec = tp / (tp + fp) if (tp + fp) else 0.0
+    rec = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
+    return {
+        "f1": round(f1, 4),
+        "precision": round(prec, 4),
+        "recall": round(rec, 4),
+        "agreement": round((tp + tn) / len(rows), 4) if rows else 0.0,
+    }
 
 
 def _sweep_bridge_thresholds(
-    labeled_bridge_rows: list[dict[str, Any]],
-    current_cal: dict[str, Any],
-) -> tuple[tuple[float, float, float], dict[str, float], dict[str, float]]:
-    """Finds (min_embedding, min_token, veto_floor) maximizing F1 (tie-break: precision) on human grades."""
-    cur_tuple = (
-        float(current_cal["min_embedding_score"]),
-        float(current_cal["min_token_score"]),
-        float(current_cal["embedding_veto_floor"]),
-    )
+    tuning_rows: list[dict[str, Any]],
+    current: BridgeThresholds,
+    matcher: Any,
+) -> BridgeThresholds:
+    """Picks the thresholds with the best F1 on the tuning half (then precision, then agreement).
 
-    def _eval_tuple(tup: tuple[float, float, float]) -> dict[str, float]:
-        strict = [r for r in labeled_bridge_rows if r["human_verdict"] in ("same_intent", "wrong_intent")]
-        if not strict:
-            return {"f1": 1.0, "precision": 1.0, "recall": 1.0, "agreement": 1.0}
-        tp = fp = fn = tn = 0
-        for r in strict:
-            pred = evaluate_bridge_pair_with_thresholds(
-                token_similarity=r["token_similarity"],
-                embedding_cosine=r["embedding_cosine"],
-                is_exact=r["source_text"].strip().lower() == r["candidate_query"].strip().lower(),
-                min_embedding_score=tup[0],
-                min_token_score=tup[1],
-                embedding_veto_floor=tup[2],
-            )["accepted"]
-            truth = r["human_verdict"] == "same_intent"
-            if pred and truth:
-                tp += 1
-            elif pred and not truth:
-                fp += 1
-            elif (not pred) and truth:
-                fn += 1
-            else:
-                tn += 1
-        prec = tp / (tp + fp) if (tp + fp) > 0 else (1.0 if fn == 0 else 0.0)
-        rec = tp / (tp + fn) if (tp + fn) > 0 else 1.0
-        f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else (1.0 if (fp == 0 and fn == 0) else 0.0)
-        acc = (tp + tn) / len(strict)
-        return {
-            "f1": round(f1, 4),
-            "precision": round(prec, 4),
-            "recall": round(rec, 4),
-            "agreement": round(acc, 4),
-        }
+    Ties go to whichever candidate is closest to the current thresholds, so a setting only
+    moves when the grades give a reason to move it.
+    """
 
-    baseline_metrics = _eval_tuple(cur_tuple)
-    if not labeled_bridge_rows:
-        return cur_tuple, baseline_metrics, baseline_metrics
+    def _rank(cand: BridgeThresholds) -> tuple[float, float, float, float]:
+        m = _bridge_label_metrics(tuning_rows, cand, matcher)
+        distance = sum(abs(a - b) for a, b in zip(cand, current))
+        return (m["f1"], m["precision"], m["agreement"], -round(distance, 4))
 
-    best_tuple = cur_tuple
-    best_metrics = baseline_metrics
-    candidates = {
-        cur_tuple,
-        *(
-            (emb, tok, veto)
-            for emb in (0.74, 0.78, 0.81, 0.84)
-            for tok in (0.45, 0.48, 0.54, 0.60, 0.68)
-            for veto in (0.66, 0.70, 0.74, 0.78)
-        ),
-    }
-    for cand in sorted(candidates):
-        m = _eval_tuple(cand)
-        if (m["f1"], m["precision"], m["agreement"]) > (
-            best_metrics["f1"],
-            best_metrics["precision"],
-            best_metrics["agreement"],
-        ):
-            best_tuple = cand
-            best_metrics = m
-
-    return best_tuple, baseline_metrics, best_metrics
+    return max(sorted({current, *BRIDGE_THRESHOLD_GRID}), key=_rank)
 
 
 async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any]:
@@ -1296,11 +1289,12 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
         bridge_ann_rows = conn.execute(
             "SELECT * FROM human_annotations WHERE target_type = 'bridge_match' ORDER BY id ASC"
         ).fetchall()
-        merged_dom_ov = dict(active_cal.get("domain_overrides") or {})
-        for ha in surf_ann_rows:
-            merged_dom_ov.update(jloads(ha["domain_override_json"], {}))
         max_ver_row = conn.execute("SELECT MAX(version_id) AS mv FROM calibration_versions").fetchone()
         next_ver = int(max_ver_row["mv"] or 0) + 1
+
+    # Human domain corrections are already live for every version, so both sides of the
+    # comparison score with the same set and only the learned settings differ.
+    live_dom_ov = get_domain_overrides()
 
     # Build Golden Surface Dataset with anti-overfitting holdout split when >= 6 rated items exist
     labeled_framing_rows = [r for r in surf_ann_rows if r["human_framing"] in VALID_FRAMINGS]
@@ -1344,13 +1338,33 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
         candidate_few_shots.sort(key=lambda x: 1 if x.get("note") else 0, reverse=True)
         candidate_few_shots = candidate_few_shots[:6]
 
-    # Build Golden Bridge Dataset & sweep thresholds
-    from app.bridge import _token_similarity, compute_pair_embedding_cosine
+    # Build Golden Bridge Dataset, then tune thresholds on one half and score them on the other.
+    # Every decision here comes from the production matcher (bridge._GscMatchIndex).
+    global _calibration_matcher
+    from app.bridge import (
+        _token_similarity,
+        build_bridge_matcher,
+        compute_pair_embedding_cosine,
+        count_fanout_links,
+    )
+
+    matcher = build_bridge_matcher()
+    cur_thresholds: BridgeThresholds = (
+        float(active_cal["min_embedding_score"]),
+        float(active_cal["min_token_score"]),
+        float(active_cal["embedding_veto_floor"]),
+    )
 
     bridge_eval_rows: list[dict[str, Any]] = []
+    stale_bridge_labels = 0
     for br in bridge_ann_rows:
         stxt = str(br["source_text"])
         cq = str(br["candidate_query"])
+        if cq.strip().lower() not in matcher.exact_map:
+            # The graded GSC query is no longer in the synced data, so no threshold could
+            # reproduce or reject this link and the grade cannot be scored.
+            stale_bridge_labels += 1
+            continue
         bridge_eval_rows.append(
             {
                 "source_text": stxt,
@@ -1358,25 +1372,79 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
                 "token_similarity": _token_similarity(stxt, cq),
                 "embedding_cosine": compute_pair_embedding_cosine(stxt, cq),
                 "human_verdict": str(br["bridge_verdict"]),
+                "is_holdout": False,
             }
         )
 
-    (best_emb, best_tok, best_veto), bridge_before, bridge_after = _sweep_bridge_thresholds(
-        bridge_eval_rows, active_cal
+    strict_bridge_rows = [
+        r for r in bridge_eval_rows if r["human_verdict"] in ("same_intent", "wrong_intent")
+    ]
+    n_same = sum(1 for r in strict_bridge_rows if r["human_verdict"] == "same_intent")
+    n_wrong = len(strict_bridge_rows) - n_same
+
+    bridge_sweep_skipped_reason = ""
+    bridge_tuning_rows: list[dict[str, Any]] = []
+    bridge_holdout_rows: list[dict[str, Any]] = []
+    if (
+        len(strict_bridge_rows) < MIN_BRIDGE_LABELS_FOR_SWEEP
+        or min(n_same, n_wrong) < MIN_BRIDGE_LABELS_PER_VERDICT
+    ):
+        bridge_sweep_skipped_reason = (
+            f"Thresholds left unchanged: re-tuning needs at least {MIN_BRIDGE_LABELS_FOR_SWEEP} "
+            f"same-intent/wrong-intent grades with {MIN_BRIDGE_LABELS_PER_VERDICT} of each "
+            f"(have {n_same} same-intent, {n_wrong} wrong-intent)."
+        )
+    else:
+        bridge_tuning_rows, bridge_holdout_rows = _split_bridge_labels(strict_bridge_rows)
+        for r in bridge_holdout_rows:
+            r["is_holdout"] = True
+
+    if bridge_sweep_skipped_reason:
+        best_thresholds = cur_thresholds
+        # Informational only: how the unchanged thresholds agree with the grades so far
+        bridge_before = _bridge_label_metrics(strict_bridge_rows, cur_thresholds, matcher)
+        bridge_after = bridge_before
+    else:
+        # The sweep runs the full matcher a few thousand times, so keep it off the event loop
+        best_thresholds = await asyncio.to_thread(
+            _sweep_bridge_thresholds, bridge_tuning_rows, cur_thresholds, matcher
+        )
+        bridge_before = _bridge_label_metrics(bridge_holdout_rows, cur_thresholds, matcher)
+        bridge_after = _bridge_label_metrics(bridge_holdout_rows, best_thresholds, matcher)
+    best_emb, best_tok, best_veto = best_thresholds
+
+    # What the change does to the whole bridge, beyond the graded pairs
+    links_before = await asyncio.to_thread(
+        count_fanout_links,
+        matcher,
+        min_embedding_score=cur_thresholds[0],
+        min_token_score=cur_thresholds[1],
+        embedding_veto_floor=cur_thresholds[2],
+    )
+    links_after = (
+        links_before
+        if best_thresholds == cur_thresholds
+        else await asyncio.to_thread(
+            count_fanout_links,
+            matcher,
+            min_embedding_score=best_emb,
+            min_token_score=best_tok,
+            embedding_veto_floor=best_veto,
+        )
     )
 
     # Evaluate Active (vK) vs Candidate (vK+1) on Golden Surface Set (and publish formal Weave Evaluation when online)
     active_surf_model = SurfaceScorerCandidateModel(
         version_label=active_cal["label"],
         calibration_version=int(active_cal["version_id"]),
-        domain_overrides=active_cal.get("domain_overrides") or {},
+        domain_overrides=live_dom_ov,
         framing_few_shots=active_cal.get("framing_few_shots") or [],
     )
     cand_label = f"v{next_ver} (Human-Calibrated)"
     cand_surf_model = SurfaceScorerCandidateModel(
         version_label=cand_label,
         calibration_version=next_ver,
-        domain_overrides=merged_dom_ov,
+        domain_overrides=live_dom_ov,
         framing_few_shots=candidate_few_shots,
     )
 
@@ -1445,6 +1513,7 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
                 holdout_after_acc = round(ha_hits / h_total, 4)
 
     if bridge_eval_rows and ensure_weave_ready() is not None:
+        _calibration_matcher = matcher
         try:
             b_ds = weave.publish(weave.Dataset(name="golden-bridge-matches", rows=bridge_eval_rows))
             b_ev = weave.Evaluation(
@@ -1471,11 +1540,16 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
                 __weave={"display_name": f"Bridge Matcher | {cand_label}"},
             )
         except Exception as exc:
-            logger.debug("Online Weave bridge eval skipped: %s", redact_secrets(exc))
+            logger.warning("Online Weave bridge eval skipped: %s", redact_secrets(exc))
+        finally:
+            _calibration_matcher = None
 
     # Fast 12-Prompt Canary Comparison on stored runs (shows concrete flips without running all 226 prompts!)
+    # Re-judging is only informative when the framing judge itself changed. With identical
+    # few-shots any difference would be LLM run-to-run noise, not an effect of calibration.
+    judge_changed = candidate_few_shots != list(active_cal.get("framing_few_shots") or [])
     canary_flips: list[dict[str, Any]] = []
-    if canary_ids:
+    if canary_ids and judge_changed:
         placeholders = ",".join("?" for _ in canary_ids)
         with get_conn() as conn:
             c_runs = conn.execute(
@@ -1485,6 +1559,7 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
                 FROM prompt_runs pr
                 JOIN prompts p ON p.id = pr.prompt_id
                 WHERE pr.prompt_id IN ({placeholders})
+                ORDER BY pr.id DESC
                 LIMIT 24
                 """,
                 tuple(canary_ids),
@@ -1513,10 +1588,13 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
     # Automatic Regression Gate
     primary_surf_before = holdout_before_acc if holdout_before_acc is not None else surf_before_acc
     primary_surf_after = holdout_after_acc if holdout_after_acc is not None else surf_after_acc
-    composite_before = 0.5 * primary_surf_before + 0.5 * bridge_before["f1"]
-    composite_after = 0.5 * primary_surf_after + 0.5 * bridge_after["f1"]
-
-    regressed = composite_after < (composite_before - 0.001)
+    # Each part is gated on its own, so a gain in framing cannot hide a loss in the bridge.
+    # The bridge only counts when its thresholds were actually re-tuned and scored on a holdout.
+    surface_regressed = primary_surf_after < (primary_surf_before - 0.001)
+    bridge_regressed = (
+        not bridge_sweep_skipped_reason and bridge_after["f1"] < (bridge_before["f1"] - 0.001)
+    )
+    regressed = bool(surface_regressed or bridge_regressed)
     promoted = bool(force_promote or not regressed)
 
     eval_summary = {
@@ -1528,10 +1606,24 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
         "surface_framing_agreement_after": round(surf_after_acc, 4),
         "holdout_agreement_before": round(holdout_before_acc, 4) if holdout_before_acc is not None else None,
         "holdout_agreement_after": round(holdout_after_acc, 4) if holdout_after_acc is not None else None,
+        "surface_regressed": bool(surface_regressed),
+        # Scored on the held-out half when thresholds were re-tuned, otherwise on every
+        # scoreable grade under the unchanged thresholds (see bridge_sweep_skipped_reason)
         "bridge_f1_before": bridge_before["f1"],
         "bridge_f1_after": bridge_after["f1"],
         "bridge_precision_before": bridge_before["precision"],
         "bridge_precision_after": bridge_after["precision"],
+        "bridge_regressed": bool(bridge_regressed),
+        "bridge_sweep_skipped_reason": bridge_sweep_skipped_reason,
+        "bridge_tuning_count": len(bridge_tuning_rows),
+        "bridge_holdout_count": len(bridge_holdout_rows),
+        "bridge_stale_label_count": stale_bridge_labels,
+        "bridge_thresholds_before": list(cur_thresholds),
+        "bridge_thresholds_after": list(best_thresholds),
+        "fanout_total": links_before["fanouts"],
+        "fanout_links_before": links_before["linked"],
+        "fanout_links_after": links_after["linked"],
+        "canary_judge_changed": judge_changed,
         "canary_prompt_count": len(canary_ids),
         "canary_flips": canary_flips[:10],
         "weave_synced": sync_stats,
@@ -1558,19 +1650,17 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
                 best_emb,
                 best_tok,
                 best_veto,
-                json.dumps(merged_dom_ov),
+                # The next three are records of what was in force at creation, kept for audit
+                json.dumps(live_dom_ov),
                 json.dumps(candidate_few_shots),
                 json.dumps(canary_ids),
-                json.dumps(active_cal.get("cohort_dataset_refs") or {}),
+                json.dumps(get_app_state("cohort_dataset_refs", {})),
                 json.dumps(eval_summary),
                 weave_eval_url,
                 1 if (regressed and not force_promote) else 0,
                 1 if promoted else 0,
             ),
         )
-
-    if promoted and merged_dom_ov:
-        _refresh_stored_citation_categories(merged_dom_ov)
 
     return {
         "new_version_id": next_ver,
@@ -1583,7 +1673,13 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
 
 
 def activate_calibration_version(version_id: int) -> dict[str, Any]:
-    """1-click rollback or promotion to any historical calibration_versions snapshot."""
+    """1-click rollback or promotion to any historical calibration_versions snapshot.
+
+    Switching version restores that version's learned settings exactly: the bridge thresholds
+    and the framing few-shots. Individual human corrections (wrong_intent blocks, domain
+    categories, framing overrides) are not part of a version; they stay until the grade
+    itself is undone.
+    """
     with get_conn() as conn:
         target = conn.execute(
             "SELECT * FROM calibration_versions WHERE version_id = ?",
@@ -1597,9 +1693,7 @@ def activate_calibration_version(version_id: int) -> dict[str, Any]:
             (version_id,),
         )
 
-    active = get_active_calibration()
-    _refresh_stored_citation_categories(active.get("domain_overrides") or {})
-    return active
+    return get_active_calibration()
 
 
 # ============================================================================
@@ -1619,8 +1713,11 @@ def _get_or_pin_cohort_dataset(prompt_rows: list[dict[str, Any]]) -> Any:
         for r in sorted(prompt_rows, key=lambda x: int(x["id"]))
     ]
 
-    cal = get_active_calibration()
-    refs_map = dict(cal.get("cohort_dataset_refs") or {})
+    refs_map = get_app_state("cohort_dataset_refs")
+    if refs_map is None:
+        # Databases from before app_state kept these refs on the active version row
+        refs_map = get_active_calibration().get("cohort_dataset_refs") or {}
+    refs_map = dict(refs_map)
     saved_uri = refs_map.get(cohort_hash)
     if saved_uri:
         try:
@@ -1633,11 +1730,7 @@ def _get_or_pin_cohort_dataset(prompt_rows: list[dict[str, Any]]) -> Any:
     uri_fn = getattr(pub_ref, "uri", None)
     uri_str = uri_fn() if callable(uri_fn) else str(pub_ref)
     refs_map[cohort_hash] = uri_str
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE calibration_versions SET cohort_dataset_refs_json = ? WHERE version_id = ?",
-            (json.dumps(refs_map), int(cal["version_id"])),
-        )
+    set_app_state("cohort_dataset_refs", refs_map)
     return pub_ref
 
 
@@ -1896,6 +1989,8 @@ def get_weave_calibration_state() -> dict[str, Any]:
         "weave_urls": urls,
         "active_calibration": active,
         "versions": versions,
+        # Live human domain corrections; the same under every calibration version
+        "domain_overrides": get_domain_overrides(),
         "annotation_count": len(annotations),
         "annotations": annotations,
         "canary_prompt_ids": canary_ids,

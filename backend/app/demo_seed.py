@@ -37,6 +37,7 @@ def load_demo_project() -> dict[str, Any]:
         conn.execute(
             "UPDATE calibration_versions SET domain_overrides_json = '{}', framing_few_shots_json = '[]', canary_prompt_ids_json = '[]', is_active = 1 WHERE version_id = 0"
         )
+        conn.execute("DELETE FROM app_state")
         conn.execute("DELETE FROM prompt_runs")
         conn.execute("DELETE FROM prompts")
         conn.execute("DELETE FROM gsc_rows")
