@@ -50,6 +50,13 @@ export interface ApiStatus {
   openai_model: string;
   gsc_row_count: number;
   gsc_data_mode: GscDataMode;
+  last_gsc_sync?: {
+    truncated: boolean;
+    row_limit: number;
+    rows_ingested: number;
+    start_date: string;
+    end_date: string;
+  } | null;
   embedding_status?: {
     gsc_queries_total: number;
     gsc_queries_embedded: number;
@@ -207,6 +214,7 @@ export const api = {
       distinct_pages: number;
       pages_fetched: number;
       truncated: boolean;
+      row_limit: number;
       start_date: string;
       end_date: string;
     }>(`/api/gsc/sync?days=${days}`, { method: "POST" }),

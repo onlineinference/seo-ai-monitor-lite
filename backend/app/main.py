@@ -47,6 +47,7 @@ from app.bridge import (
 from app.config import get_settings, redact_secrets
 from app.db import (
     get_active_calibration,
+    get_app_state,
     get_brand_profile,
     get_conn,
     init_db,
@@ -292,6 +293,7 @@ async def api_status() -> dict[str, Any]:
         "openai_model": s.openai_model,
         "gsc_row_count": int(gsc_cnt),
         "gsc_data_mode": get_gsc_data_mode(),
+        "last_gsc_sync": get_app_state("last_gsc_sync"),
         "embedding_status": get_embedding_status(),
         "prompt_count": int(prompt_cnt),
         "persistent_volume": s.using_persistent_volume,

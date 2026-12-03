@@ -1507,22 +1507,34 @@ def compute_opportunities() -> list[dict[str, Any]]:
         if q["has_ai_overview"] is False:
             continue
 
+        # The data shows a CTR drop that ranking and demand do not explain, and (once checked)
+        # that an AI Overview is on the SERP. It cannot show the Overview caused the drop, so
+        # the copy states what was observed and leaves the cause as the likely explanation.
+        ranking_page = q["top_page"] or "the ranking page"
         if q["has_ai_overview"] is True:
             opp_type = "aio_ctr_cannibalization"
             cite_status = (
-                "Confirmed AI Overview active — your domain IS cited in reference cards"
+                "An AI Overview appeared when this SERP was checked, and it cites your domain"
                 if q["aio_brand_cited"]
                 else (
-                    "Confirmed AI Overview active — brand mentioned in text, but 0 cited links"
+                    "An AI Overview appeared when this SERP was checked; it names your brand but links to none of your pages"
                     if q.get("aio_brand_mentioned")
-                    else "Confirmed AI Overview active — your brand is NOT cited"
+                    else "An AI Overview appeared when this SERP was checked, and it does not cite your domain"
                 )
             )
-            title = f"Confirmed AIO CTR Cannibalization ({delta}% CTR) on \"{q['query']}\""
+            title = f"CTR down {abs(delta)}% at a stable position, with an AI Overview on \"{q['query']}\""
+            action = (
+                f"The Overview is a likely cause, though other SERP changes can do the same. Compare {ranking_page} "
+                f"with the sources the Overview cites, and track the buyer prompts behind this query."
+            )
         else:
             opp_type = "suspected_zero_click_drop"
-            cite_status = "SERP not checked yet — click Signals in Tab 2 to verify AI Overview presence"
-            title = f"Suspected Zero-Click CTR Drop ({delta}% CTR) on \"{q['query']}\""
+            cite_status = "This SERP has not been checked for an AI Overview yet"
+            title = f"CTR down {abs(delta)}% at a stable position on \"{q['query']}\" (cause not checked)"
+            action = (
+                "Check the live SERP first (Verify AIO Live, or Signals in Tab 2). An AI Overview is one possible "
+                "cause; ads and other SERP features are others."
+            )
 
         opportunities.append(
             {
@@ -1534,10 +1546,7 @@ def compute_opportunities() -> list[dict[str, Any]]:
                     f"({prev_pos} -> {curr_pos}), while CTR fell from {(q['prev_ctr'] or 0)*100:.1f}% to {(q['curr_ctr'] or 0)*100:.1f}%. "
                     f"{cite_status}."
                 ),
-                "action": (
-                    f"Structure concise 40–60 word direct answers and comparison tables on {q['top_page'] or 'the ranking page'} "
-                    f"to win the AI Overview citation card, and track buyer follow-up prompts."
-                ),
+                "action": action,
                 "metric_badge": f"{delta}% CTR · Pos {curr_pos}",
                 "query": q["query"],
                 "url": q["top_page"],
@@ -1552,17 +1561,29 @@ def compute_opportunities() -> list[dict[str, Any]]:
         imps = fm.get("gsc_impressions") or 0
         if mq and mq not in seen_fanout_gsc and pos and 3.2 <= float(pos) <= 22.0 and imps >= 50:
             seen_fanout_gsc.add(mq)
+            is_exact = fm.get("match_method") == "exact"
             opportunities.append(
                 {
                     "type": "striking_distance_fanout",
                     "priority": min(95, int(62 + min(26, imps / 120))),
-                    "title": f"OpenAI web_search ran \"{fm['fanout_query']}\" — you rank Pos {pos} on \"{mq}\"",
+                    "title": (
+                        f"OpenAI web_search ran \"{fm['fanout_query']}\" — you rank Pos {pos} for it"
+                        if is_exact
+                        else f"OpenAI web_search ran \"{fm['fanout_query']}\" — you rank Pos {pos} on the closest GSC query, \"{mq}\""
+                    ),
                     "summary": (
-                        f"When answering \"{fm['prompt_text']}\", OpenAI's web_search tool executed a query matching your GSC keyword "
-                        f"\"{mq}\" ({imps:,} impressions, weighted pos {pos}, {fm['match_method']} match)."
+                        f"When answering \"{fm['prompt_text']}\", OpenAI's web_search tool ran "
+                        + (
+                            f"your GSC keyword \"{mq}\" word for word ({imps:,} impressions, weighted pos {pos})."
+                            if is_exact
+                            else f"a query that was matched to your GSC keyword \"{mq}\" "
+                            f"({imps:,} impressions, weighted pos {pos}, {fm['match_method']} match)."
+                        )
                     ),
                     "action": (
-                        f"Lifting \"{mq}\" from position {pos} into the Top 3 directly improves retrieval odds for grounded AI answers."
+                        ("Moving" if is_exact else "Check that the two queries really share an intent. If they do, moving")
+                        + f" \"{mq}\" up from position {pos} should make the page more likely to be among the results "
+                        f"the model reads; how much is not measured here."
                     ),
                     "metric_badge": f"Pos {pos}",
                     "query": mq,
@@ -1588,23 +1609,25 @@ def compute_opportunities() -> list[dict[str, Any]]:
         if pg["impressions"] >= 200 and 0 < pg["avg_position"] <= 12.0 and pg["total_ai_citations"] == 0:
             lead_q = f" led by \"{pg['top_query']}\"" if pg["top_query"] else ""
             prompt_boost = 8 if pg["is_prompt_related"] else 0
-            prompt_note = (
-                f" (directly tied to {pg['related_prompt_count']} monitored prompt(s))"
-                if pg["related_prompt_count"] > 0
-                else ""
-            )
+            has_prompts = pg["related_prompt_count"] > 0
+            prompt_note = f" (tied to {pg['related_prompt_count']} monitored prompt(s))" if has_prompts else ""
             opportunities.append(
                 {
                     "type": "high_seo_zero_ai_page",
                     "priority": min(94, int(54 + prompt_boost + min(30, pg["impressions"] / 150))),
-                    "title": f"High-SEO / Zero-AI-Citation Page: {pg['canonical_url']}",
+                    "title": f"Ranks in search, not cited in monitored AI answers: {pg['canonical_url']}",
                     "summary": (
                         f"Earns {pg['impressions']:,} GSC impressions ({pg['clicks']:,} clicks, weighted pos {pg['avg_position']})"
-                        f"{lead_q}{prompt_note}, yet received 0 owned citations across AI Overviews, AI Mode, and OpenAI web_search"
-                        + (f" while AI cited {rival_hint}." if rival_hint else ".")
+                        f"{lead_q}{prompt_note}, but was not cited in the latest AI Overview, AI Mode or OpenAI web_search "
+                        f"answer to any monitored prompt"
+                        + (f". Most-cited other domains across those answers: {rival_hint}." if rival_hint else ".")
                     ),
                     "action": (
-                        "Add extractable comparison tables, clear H2 question-and-answer blocks, and original data benchmarks so AI surfaces cite this URL."
+                        "Compare this page with the sources those answers do cite, and look for what they cover "
+                        "that this page does not."
+                        if has_prompts
+                        else "No monitored prompt covers this page's topic yet, so the missing citations may only mean "
+                        "nothing has asked. Track a prompt for it first."
                     ),
                     "metric_badge": f"{pg['impressions']:,} impr · 0 AI links",
                     "query": pg["top_query"],

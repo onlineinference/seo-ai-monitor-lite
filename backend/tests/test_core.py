@@ -178,6 +178,16 @@ async def test_gsc_api_startrow_pagination_and_bridge_attribution(
             # Impression-weighted position: (3.0*600 + 5.0*400) / 1000 = 3.8 (NOT unweighted 4.0)
             assert audit_q["avg_position"] == 3.8
 
+            # A sync that fits under the row limit is reported as complete, and stays reported
+            assert res["truncated"] is False
+            assert (await client.get("/api/status")).json()["last_gsc_sync"]["truncated"] is False
+
+            # Hitting the row limit means rows were left behind; the status keeps saying so
+            capped = await gsc_mod.sync_gsc_api(days=28, max_rows=2)
+            assert (capped["rows_ingested"], capped["truncated"], capped["row_limit"]) == (2, True, 2)
+            last_sync = (await client.get("/api/status")).json()["last_gsc_sync"]
+            assert (last_sync["truncated"], last_sync["row_limit"]) == (True, 2)
+
 
 @pytest.mark.asyncio
 async def test_cloud_fail_closed_unicode_passcode_and_rate_limit(

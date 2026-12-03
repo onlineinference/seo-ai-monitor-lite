@@ -11,7 +11,7 @@ import httpx
 from google.oauth2 import service_account
 
 from app.config import get_settings, redact_secrets
-from app.db import get_brand_profile, get_conn
+from app.db import get_brand_profile, get_conn, set_app_state
 from app.scorer import canonicalize_url
 
 GSC_SCOPES = ["https://www.googleapis.com/auth/webmasters.readonly"]
@@ -168,7 +168,7 @@ async def sync_gsc_api(*, days: int = 28, max_rows: int = GSC_MAX_SYNC_ROWS) -> 
                 params,
             )
 
-    return {
+    result = {
         "site_url": site_url,
         "data_mode": get_gsc_data_mode(),
         "rows_ingested": len(params),
@@ -176,6 +176,10 @@ async def sync_gsc_api(*, days: int = 28, max_rows: int = GSC_MAX_SYNC_ROWS) -> 
         "distinct_pages": len({r[4] for r in params}),
         "pages_fetched": pages_fetched,
         "truncated": len(params) >= max_rows,
+        "row_limit": max_rows,
         "start_date": start_dt.isoformat(),
         "end_date": end_dt.isoformat(),
     }
+    # Kept so the UI can keep saying the stored data is partial after the sync message is gone
+    set_app_state("last_gsc_sync", result)
+    return result

@@ -18,6 +18,14 @@ import {
 } from "lucide-react";
 import { api, ApiStatus, BrandProfile } from "../api";
 
+// The type ids name a suspected cause; the labels say only what was observed
+const OPPORTUNITY_LABELS: Record<string, string> = {
+  aio_ctr_cannibalization: "CTR drop · AI Overview present",
+  suspected_zero_click_drop: "CTR drop · cause not checked",
+  striking_distance_fanout: "AI fan-out query · striking distance",
+  high_seo_zero_ai_page: "Ranks in search · no AI citations",
+};
+
 export function OpportunitiesSyncTab({
   status,
   brand,
@@ -124,7 +132,9 @@ export function OpportunitiesSyncTab({
     onSuccess: (res) => {
       setSyncError(null);
       setSyncMessage(
-        `Synced ${res.rows_ingested.toLocaleString()} Search Console rows (${res.distinct_queries.toLocaleString()} queries, ${res.distinct_pages.toLocaleString()} pages across ${res.pages_fetched} API page(s)) from ${res.site_url} (${res.start_date} → ${res.end_date}).`
+        `Synced ${res.rows_ingested.toLocaleString()} Search Console rows (${res.distinct_queries.toLocaleString()} queries, ${res.distinct_pages.toLocaleString()} pages across ${res.pages_fetched} API page(s)) from ${res.site_url} (${res.start_date} → ${res.end_date}).${
+          res.truncated ? " The row limit was reached, so this is a partial copy of the window (see the notice below)." : ""
+        }`
       );
       qc.invalidateQueries();
     },
@@ -204,6 +214,14 @@ export function OpportunitiesSyncTab({
           </div>
         </div>
 
+        {status.last_gsc_sync?.truncated && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+            <strong>Partial Search Console data:</strong> the last sync ({status.last_gsc_sync.start_date} →{" "}
+            {status.last_gsc_sync.end_date}) stopped at the {status.last_gsc_sync.row_limit.toLocaleString()}-row
+            limit, so Search Console had more rows than were stored. Totals, CTR changes and opportunities below
+            are computed from the stored part only. A shorter date range leaves less behind.
+          </div>
+        )}
         {embedding?.last_error && (
           <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
             <strong>Embedding incomplete:</strong> {embedding.last_error}. Missing texts are retried on the next sync, scan, or restart.
@@ -667,7 +685,7 @@ export function OpportunitiesSyncTab({
                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] border ${badgeColor}`}
                       >
                         <Icon className="w-3 h-3" />
-                        {opp.type.replaceAll("_", " ")}
+                        {OPPORTUNITY_LABELS[opp.type] ?? opp.type.replaceAll("_", " ")}
                       </span>
                       <span className="font-mono text-xs text-slate-300">
                         {opp.metric_badge} · Priority {opp.priority}
