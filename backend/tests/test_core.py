@@ -889,6 +889,299 @@ async def test_rejudge_framing_fills_unjudged_runs_and_leaves_failures_untouched
             assert framings["not-mentioned"] == ("not_mentioned", "")
 
 
+@pytest.mark.asyncio
+async def test_calibration_judges_with_weave_few_shots_and_rejects_runs_where_the_judge_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from weave.trace.vals import make_trace_obj
+
+    import app.weave_ops as weave_ops
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "judge_cal.db"))
+    monkeypatch.setattr(settings, "railway_environment", "")
+    monkeypatch.setattr(settings, "app_password", "")
+    monkeypatch.setattr(settings, "openai_api_key", "sk-test-not-real")
+    monkeypatch.setattr(settings, "wandb_api_key", "")
+
+    judge_down = {"value": False}
+    system_prompts: list[str] = []
+
+    class _FakeCompletions:
+        async def create(self, *, messages: list[dict[str, str]], **_kwargs: object) -> SimpleNamespace:
+            if judge_down["value"]:
+                raise RuntimeError("judge unavailable")
+            system_prompts.append(messages[0]["content"])
+            content = json.dumps({"framing": "viable_alternative", "rationale": "One of several."})
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")]
+            )
+
+    class _FakeOpenAI:
+        def __init__(self, **_kwargs: object) -> None:
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+    monkeypatch.setattr(weave_ops, "AsyncOpenAI", _FakeOpenAI)
+
+    # Inside a Weave evaluation the model's few-shots are Weave's traced list, which raises
+    # on slices. The judge must still be the one that answers, with the examples in its prompt.
+    traced_shots = make_trace_obj(
+        [{"prompt_text": "p", "answer_excerpt": "a", "wrong_framing": "recommended_leader",
+          "human_framing": "viable_alternative", "note": "First of three equals is not a leader."}],
+        None, None, None,
+    )
+    with pytest.raises(TypeError):
+        traced_shots[:1]
+    failures_before = weave_ops._judge_failure_count
+    label, rationale = await weave_ops.classify_brand_framing(
+        prompt_text="best widget makers",
+        raw_markdown="My Brand is one of several good widget makers.",
+        scored={"brand_mentioned": True},
+        brand={"name": "My Brand", "domain": "example.com"},
+        few_shots=traced_shots,
+    )
+    assert (label, rationale) == ("viable_alternative", "One of several.")
+    assert "First of three equals is not a leader." in system_prompts[-1]
+    assert weave_ops._judge_failure_count == failures_before
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with get_conn() as conn:
+                conn.execute("INSERT INTO prompts (prompt_text) VALUES ('best widget makers')")
+                conn.execute(
+                    """
+                    INSERT INTO prompt_runs (prompt_id, surface, raw_markdown, brand_mentioned, framing)
+                    VALUES (1, 'chatgpt', 'My Brand is the top choice for widgets.', 1, 'recommended_leader')
+                    """
+                )
+                conn.executemany(
+                    """
+                    INSERT INTO human_annotations (target_type, target_key, source_text, candidate_query, bridge_verdict)
+                    VALUES ('bridge_match', ?, ?, 'widgets', 'related_but_broad')
+                    """,
+                    [(f"bridge:source {i}::widgets", f"source {i}") for i in range(64)],
+                )
+            graded = await client.post(
+                "/api/weave/feedback",
+                json={"target_type": "surface_run", "prompt_run_id": 1, "human_framing": "viable_alternative",
+                      "note": "Praise without a comparison is not leadership."},
+            )
+            assert graded.status_code == 200
+
+            # The grade count is the number of grades, not the size of the latest page of them
+            state = (await client.get("/api/weave/state")).json()
+            assert state["annotation_count"] == 65
+            assert len(state["annotations"]) == 60
+
+            # A run where the judge fell back to the rule-based labels is not a result
+            judge_down["value"] = True
+            failed = await client.post("/api/weave/calibrate", json={})
+            assert failed.status_code == 400
+            assert "no version was created" in failed.json()["detail"]
+            assert "judge unavailable" in failed.json()["detail"]
+            assert [v["version_id"] for v in (await client.get("/api/weave/state")).json()["versions"]] == [0]
+
+            # With the judge back, the same run completes and the note reaches the judge as a few-shot
+            judge_down["value"] = False
+            system_prompts.clear()
+            done = await client.post("/api/weave/calibrate", json={})
+            assert done.status_code == 200
+            assert done.json()["eval_summary"]["canary_judge_changed"] is True
+            assert any("Praise without a comparison is not leadership." in sp for sp in system_prompts)
+
+
+@pytest.mark.asyncio
+async def test_logging_a_stored_run_for_grading_keeps_the_label_on_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.weave_ops as weave_ops
+    from app.db import init_db
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "replay.db"))
+    monkeypatch.setattr(settings, "wandb_api_key", "")
+    init_db()
+
+    judged: list[str] = []
+
+    async def _fake_classify(**kwargs: object) -> tuple[str, str]:
+        judged.append(str(kwargs["prompt_text"]))
+        return "neutral_mention", "A fresh judgment."
+
+    monkeypatch.setattr(weave_ops, "classify_brand_framing", _fake_classify)
+    common = {
+        "prompt_text": "best widget makers",
+        "surface": "chatgpt",
+        "raw_markdown": "My Brand is the top choice for widgets.",
+        "citations": [],
+        "organic_top10": [],
+        "brand": {"name": "My Brand", "domain": "example.com", "aliases": [], "competitors": []},
+        "cal": {"version_id": 0, "framing_few_shots": []},
+    }
+
+    # A run judged earlier is logged with the label the app shows, without judging again
+    replayed = await weave_ops.execute_surface_judgment(
+        **common,
+        stored_judgment={"framing": "recommended_leader", "framing_rationale": "Called the top choice."},
+    )
+    assert (replayed["framing"], replayed["framing_rationale"]) == ("recommended_leader", "Called the top choice.")
+    assert judged == []
+
+    # A run that was never judged (the column default) still goes to the judge
+    unjudged = await weave_ops.execute_surface_judgment(
+        **common, stored_judgment={"framing": "not_mentioned", "framing_rationale": ""}
+    )
+    assert unjudged["framing"] == "neutral_mention"
+    assert judged == ["best widget makers"]
+
+
+@pytest.mark.asyncio
+async def test_weave_grade_sync_reads_annotations_not_a_page_of_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.weave_ops as weave_ops
+    from app.db import init_db
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "sync.db"))
+    init_db()
+    with get_conn() as conn:
+        conn.execute("INSERT INTO prompts (prompt_text) VALUES ('best widget makers')")
+        conn.execute(
+            """
+            INSERT INTO prompt_runs (prompt_id, surface, raw_markdown, brand_mentioned, framing, weave_call_id)
+            VALUES (1, 'chatgpt', 'My Brand is fine.', 1, 'recommended_leader', 'call-run')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO bridge_match_traces (source_norm, normalized_query, source_text, matched_query, weave_call_id)
+            VALUES ('widget makers near me', 'widget makers', 'widget makers near me', 'widget makers', 'call-bridge')
+            """
+        )
+
+    def _fb(fid: str, call_id: str, field: str, value: object, created: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=fid,
+            weave_ref=f"weave:///entity/project/call/{call_id}",
+            feedback_type=f"wandb.annotation.{field}",
+            payload={"value": value},
+            created_at=created,
+        )
+
+    queries: list[dict] = []
+
+    class _FakeClient:
+        def get_calls(self, **_kwargs: object) -> list:
+            raise AssertionError("the sync must not page through calls")
+
+        def get_feedback(self, query: dict, limit: int) -> list[SimpleNamespace]:
+            queries.append(query)
+            assert limit >= 10000
+            # Returned newest first on purpose: the later annotation of a field must win
+            return [
+                _fb("f3", "call-run", "human_framing", "neutral_mention", "2026-01-02T00:00:00"),
+                _fb("f1", "call-run", "human_framing", "viable_alternative", "2026-01-01T00:00:00"),
+                _fb("f2", "call-run", "scorer_note", "Listed, not recommended.", "2026-01-01T00:00:01"),
+                _fb("f4", "call-bridge", "bridge_verdict", "wrong_intent", "2026-01-01T00:00:02"),
+                _fb("f5", "call-unknown", "human_framing", "negative_caveat", "2026-01-01T00:00:03"),
+            ]
+
+    monkeypatch.setattr(weave_ops, "ensure_weave_ready", lambda: _FakeClient())
+    assert weave_ops.sync_annotations_from_weave() == {"synced_surface": 1, "synced_bridge": 1}
+    # Only human annotation types are requested, so evaluation scorer feedback is never fetched
+    assert "wandb.annotation.human_framing" in str(queries[0])
+
+    with get_conn() as conn:
+        rows = {r["target_type"]: dict(r) for r in conn.execute("SELECT * FROM human_annotations").fetchall()}
+    assert len(rows) == 2
+    assert rows["surface_run"]["human_framing"] == "neutral_mention"
+    assert rows["surface_run"]["note"] == "Listed, not recommended."
+    assert rows["surface_run"]["source"] == "weave_ui"
+    assert rows["bridge_match"]["bridge_verdict"] == "wrong_intent"
+    assert rows["bridge_match"]["candidate_query"] == "widget makers"
+
+    # A second sync finds the same grades in Weave: nothing is counted or rewritten
+    with get_conn() as conn:
+        conn.execute("UPDATE human_annotations SET updated_at = '2026-01-05 00:00:00'")
+    assert weave_ops.sync_annotations_from_weave() == {"synced_surface": 0, "synced_bridge": 0}
+    with get_conn() as conn:
+        stamps = {r["updated_at"] for r in conn.execute("SELECT updated_at FROM human_annotations").fetchall()}
+    assert stamps == {"2026-01-05 00:00:00"}
+
+
+def test_purging_a_grade_saved_moments_ago_is_rechecked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.weave_ops as weave_ops
+    from app.db import init_db
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "purge.db"))
+    init_db()
+    monkeypatch.setattr(weave_ops, "_PURGE_RECHECK_DELAYS", (0.0, 0.0))
+
+    class _LaggingFeedback:
+        """Like Weave: feedback created a moment ago is not visible to the first purge."""
+
+        def __init__(self) -> None:
+            self.visible: set[str] = set()
+            self.pending = {"fb-new"}
+            self.purge_calls: list[str] = []
+
+        def purge(self, fid: str) -> None:
+            self.purge_calls.append(fid)
+            self.visible.discard(fid)
+
+        def refresh(self) -> list[SimpleNamespace]:
+            self.visible |= self.pending
+            self.pending = set()
+            return [SimpleNamespace(id=fid) for fid in sorted(self.visible)]
+
+    feedback = _LaggingFeedback()
+    call = SimpleNamespace(feedback=feedback)
+
+    # Run the background re-check inline so the test does not depend on thread timing
+    rechecks: list[list[str]] = []
+
+    class _InlineThread:
+        def __init__(self, target: object, args: tuple, daemon: bool) -> None:
+            assert daemon is True
+            self._target, self._args = target, args
+
+        def start(self) -> None:
+            rechecks.append(list(self._args[1]))
+            self._target(*self._args)
+
+    monkeypatch.setattr(weave_ops.threading, "Thread", _InlineThread)
+
+    # A grade that has been in Weave for a while: one purge, no re-check
+    assert weave_ops._purge_weave_feedback(call, ["fb-old"], recheck=False) == 1
+    assert rechecks == []
+
+    # A grade saved moments ago: the first purge misses it, the re-check removes it
+    feedback.purge_calls = []
+    assert weave_ops._purge_weave_feedback(call, ["fb-new", ""], recheck=True) == 1
+    assert rechecks == [["fb-new"]]
+    assert feedback.visible == set()
+    assert feedback.purge_calls == ["fb-new", "fb-new"]
+
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO human_annotations (target_type, target_key, updated_at) VALUES ('surface_run', 'run:1', datetime('now'))"
+        )
+        conn.execute(
+            "INSERT INTO human_annotations (target_type, target_key, updated_at) VALUES ('surface_run', 'run:2', datetime('now', '-5 minutes'))"
+        )
+        fresh, settled = conn.execute("SELECT * FROM human_annotations ORDER BY id").fetchall()
+    assert weave_ops._grade_is_fresh(fresh) is True
+    assert weave_ops._grade_is_fresh(settled) is False
+    assert weave_ops._grade_is_fresh(None) is False
+
+
 def test_gsc_match_index_deterministic_idf_and_impressions_tiebreak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

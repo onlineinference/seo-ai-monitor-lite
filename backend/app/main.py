@@ -646,7 +646,8 @@ async def weave_feedback_route(payload: WeaveFeedbackPayload) -> dict[str, Any]:
 @app.delete("/api/weave/feedback/{annotation_id}", dependencies=[Depends(verify_passcode)])
 async def weave_undo_feedback_route(annotation_id: int) -> dict[str, Any]:
     try:
-        return undo_human_feedback(annotation_id)
+        # Off the event loop: the Weave purge is a network call
+        return await asyncio.to_thread(undo_human_feedback, annotation_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

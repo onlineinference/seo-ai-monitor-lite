@@ -5,6 +5,8 @@ import hashlib
 import json
 import logging
 import os
+import threading
+import time
 from typing import Any
 
 import weave
@@ -86,16 +88,29 @@ def ensure_weave_ready() -> Any:
         return None
 
 
+def _weave_project_id(client: Any) -> str:
+    """Returns 'entity/project' for the active Weave client.
+
+    Weave versions differ on whether this is a `project_id` property or a `_project_id()`
+    method, so both are tried before falling back to the configured path.
+    """
+    for attr in ("project_id", "_project_id"):
+        val = getattr(client, attr, None) if client is not None else None
+        if callable(val):
+            try:
+                val = val()
+            except Exception:
+                val = None
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return get_settings().weave_project_path
+
+
 def get_weave_urls() -> dict[str, str]:
     settings = get_settings()
     if not settings.wandb_api_key.strip():
         return {"project_url": "", "traces_url": "", "evaluations_url": ""}
-    client = ensure_weave_ready()
-    proj_id = (
-        client._project_id()
-        if client is not None and hasattr(client, "_project_id")
-        else settings.weave_project_path
-    )
+    proj_id = _weave_project_id(ensure_weave_ready())
     base = f"https://wandb.ai/{proj_id}/weave"
     return {
         "project_url": base,
@@ -107,10 +122,7 @@ def get_weave_urls() -> dict[str, str]:
 def _publish_annotation_specs(client: Any) -> None:
     """Publishes multi-aspect AnnotationSpecs scoped via op_scope to our 2 judged ops."""
     global _published_spec_uris
-    try:
-        proj_id = client._project_id()
-    except Exception:
-        proj_id = get_settings().weave_project_path
+    proj_id = _weave_project_id(client)
 
     surface_scope = [f"weave:///{proj_id}/op/seo_monitor.judge_surface_answer:*"]
     bridge_scope = [f"weave:///{proj_id}/op/seo_monitor.match_search_bridge:*"]
@@ -209,6 +221,13 @@ def _heuristic_brand_framing(
     return "neutral_mention", "Brand is referenced factually without strong comparative endorsement."
 
 
+# Judge calls that fell back to the heuristic since the process started. Calibration reads
+# this before and after a run: a comparison scored partly by the fallback is not a comparison
+# of judge settings, so the run is rejected instead of being reported as a result.
+_judge_failure_count = 0
+_judge_last_error = ""
+
+
 async def classify_brand_framing(
     *,
     prompt_text: str,
@@ -222,8 +241,13 @@ async def classify_brand_framing(
     Falls back to the deterministic heuristic when there is no API key or the judge call
     fails, so a scan never stops on a judge error. The failure is logged.
     """
+    global _judge_failure_count, _judge_last_error
     if not scored.get("brand_mentioned") or not raw_markdown.strip():
         return "not_mentioned", "Brand was not mentioned in the surface response."
+
+    # Inside a Weave evaluation the few-shots arrive as Weave's traced list type, which
+    # cannot be sliced. Everything downstream works on plain lists and dicts.
+    few_shots = [dict(fs) for fs in (few_shots or [])]
 
     if not get_settings().openai_api_key.strip():
         return _heuristic_brand_framing(raw_markdown, scored, few_shots)
@@ -237,7 +261,9 @@ async def classify_brand_framing(
             few_shots=few_shots,
         )
     except Exception as exc:
-        logger.warning("LLM framing judge failed, heuristic used instead: %s", redact_secrets(exc))
+        _judge_failure_count += 1
+        _judge_last_error = redact_secrets(exc)
+        logger.warning("LLM framing judge failed, heuristic used instead: %s", _judge_last_error)
         return _heuristic_brand_framing(raw_markdown, scored, few_shots)
 
 
@@ -326,7 +352,15 @@ async def judge_surface_answer(
     calibration_version: int = 0,
     domain_overrides: dict[str, str] | None = None,
     framing_few_shots: list[dict[str, Any]] | None = None,
+    stored_judgment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Scores one AI answer and judges how it frames the brand.
+
+    `stored_judgment` is set when a run that was judged earlier is logged to Weave after the
+    fact (so a person can grade it there). The framing the app already shows is recorded as
+    is. Judging again would replace the label the person is grading with a fresh one, and the
+    judge does not always return the same label twice.
+    """
     scored = score_surface_response(
         raw_markdown=raw_markdown,
         citations=citations,
@@ -334,13 +368,18 @@ async def judge_surface_answer(
         brand=brand,
         domain_overrides=domain_overrides or {},
     )
-    framing, rationale = await classify_brand_framing(
-        prompt_text=prompt_text,
-        raw_markdown=raw_markdown,
-        scored=scored,
-        brand=brand,
-        few_shots=framing_few_shots or [],
-    )
+    stored_label = str((stored_judgment or {}).get("framing") or "")
+    if scored.get("brand_mentioned") and stored_label in VALID_FRAMINGS and stored_label != "not_mentioned":
+        framing = stored_label
+        rationale = str((stored_judgment or {}).get("framing_rationale") or "")
+    else:
+        framing, rationale = await classify_brand_framing(
+            prompt_text=prompt_text,
+            raw_markdown=raw_markdown,
+            scored=scored,
+            brand=brand,
+            few_shots=framing_few_shots or [],
+        )
     scored["framing"] = framing
     scored["framing_rationale"] = rationale
     scored["calibration_version"] = calibration_version
@@ -356,11 +395,15 @@ async def execute_surface_judgment(
     organic_top10: list[dict[str, Any]],
     brand: dict[str, Any],
     cal: dict[str, Any] | None = None,
+    stored_judgment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Runs judge_surface_answer and attaches weave_call_id + weave_trace_url when Weave is enabled."""
+    """Runs judge_surface_answer and attaches weave_call_id + weave_trace_url when Weave is enabled.
+
+    Pass `stored_judgment` to log an already-judged run without judging it again.
+    """
     active_cal = cal or get_active_calibration()
     client = ensure_weave_ready()
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "prompt_text": prompt_text,
         "surface": surface,
         "raw_markdown": raw_markdown,
@@ -371,6 +414,8 @@ async def execute_surface_judgment(
         "domain_overrides": get_domain_overrides(),
         "framing_few_shots": active_cal.get("framing_few_shots") or [],
     }
+    if stored_judgment:
+        kwargs["stored_judgment"] = stored_judgment
 
     weave_call_id = ""
     weave_trace_url = ""
@@ -380,7 +425,7 @@ async def execute_surface_judgment(
             weave_call_id = str(getattr(call, "id", "") or "")
             weave_trace_url = str(getattr(call, "ui_url", "") or "")
             if not weave_trace_url and weave_call_id:
-                proj = client._project_id() if hasattr(client, "_project_id") else get_settings().weave_project_path
+                proj = _weave_project_id(client)
                 weave_trace_url = f"https://wandb.ai/{proj}/r/call/{weave_call_id}"
         except Exception as exc:
             logger.warning("Weave trace call fallback: %s", redact_secrets(exc))
@@ -494,7 +539,7 @@ def ensure_bridge_trace_logged(
             weave_call_id = str(getattr(call, "id", "") or "")
             weave_trace_url = str(getattr(call, "ui_url", "") or "")
             if not weave_trace_url and weave_call_id:
-                proj = client._project_id() if hasattr(client, "_project_id") else get_settings().weave_project_path
+                proj = _weave_project_id(client)
                 weave_trace_url = f"https://wandb.ai/{proj}/r/call/{weave_call_id}"
         except Exception as exc:
             logger.debug("Bridge Weave trace skipped: %s", redact_secrets(exc))
@@ -533,10 +578,60 @@ def ensure_bridge_trace_logged(
 # ============================================================================
 # BI-DIRECTIONAL HUMAN FEEDBACK + UNDO / PURGE
 # ============================================================================
+# Weave makes new feedback visible about a second after it is created, and a purge sent before
+# then removes nothing and reports no error. A grade saved within this many seconds is treated
+# as possibly not visible yet: its purge is sent at once and then repeated in the background,
+# so undoing a grade straight after saving it does not leave the annotation behind in Weave.
+FRESH_GRADE_SECONDS = 15
+_PURGE_RECHECK_DELAYS = (2.0, 5.0)
+
+
+def _grade_is_fresh(annotation_row: Any) -> bool:
+    """True when the stored grade was saved or changed in the last few seconds."""
+    if not annotation_row:
+        return False
+    with get_conn() as conn:
+        age = conn.execute(
+            "SELECT (julianday('now') - julianday(?)) * 86400.0 AS age",
+            (str(annotation_row["updated_at"] or ""),),
+        ).fetchone()["age"]
+    return age is None or float(age) < FRESH_GRADE_SECONDS
+
+
+def _recheck_purged_feedback(call: Any, feedback_ids: list[str]) -> None:
+    """Purges again any of the given feedback objects that became visible after the first purge."""
+    for delay in _PURGE_RECHECK_DELAYS:
+        time.sleep(delay)
+        try:
+            # refresh() always asks the server; execute() would return a cached list
+            still_there = {str(fb.id) for fb in call.feedback.refresh()} & set(feedback_ids)
+            for fid in still_there:
+                call.feedback.purge(fid)
+        except Exception as exc:
+            logger.warning("Weave feedback purge re-check failed: %s", redact_secrets(exc))
+            return
+
+
+def _purge_weave_feedback(call: Any, feedback_ids: list[Any], *, recheck: bool) -> int:
+    """Purges feedback objects from a Weave call by id. Returns how many were sent for purging."""
+    ids = [str(fid) for fid in feedback_ids if fid]
+    sent = 0
+    for fid in ids:
+        try:
+            call.feedback.purge(fid)
+            sent += 1
+        except Exception as exc:
+            logger.warning("Weave feedback purge failed: %s", redact_secrets(exc))
+    if recheck and ids:
+        threading.Thread(target=_recheck_purged_feedback, args=(call, ids), daemon=True).start()
+    return sent
+
+
 def _push_feedback_to_weave_call(
     weave_call_id: str,
     prior_feedback_ids: list[str],
     fields: list[tuple[str, Any]],
+    prior_is_fresh: bool = False,
 ) -> list[str]:
     client = ensure_weave_ready()
     if client is None or not weave_call_id:
@@ -547,12 +642,7 @@ def _push_feedback_to_weave_call(
         if hasattr(client, "flush"):
             client.flush()
         call = client.get_call(weave_call_id)
-        for old_fid in prior_feedback_ids:
-            if old_fid:
-                try:
-                    call.feedback.purge(old_fid)
-                except Exception:
-                    pass
+        _purge_weave_feedback(call, prior_feedback_ids, recheck=prior_is_fresh)
 
         for spec_name, val in fields:
             if val is None or val == "":
@@ -629,7 +719,8 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
         weave_call_id = str(rrow["weave_call_id"] or "")
         weave_trace_url = str(rrow["weave_trace_url"] or "")
 
-        # If this historical run wasn't traced in Weave yet, trace it on-demand so feedback binds to a real Call
+        # If this historical run wasn't traced in Weave yet, trace it on-demand so feedback binds to a
+        # real Call. The stored judgment is logged as is: the grade is about the label on screen.
         if not weave_call_id and ensure_weave_ready() is not None:
             brand = get_brand_profile()
             judged = await execute_surface_judgment(
@@ -640,6 +731,10 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                 organic_top10=jloads(rrow["organic_top10_json"], []),
                 brand=brand,
                 cal=cal,
+                stored_judgment={
+                    "framing": str(rrow["framing"] or ""),
+                    "framing_rationale": str(rrow["framing_rationale"] or ""),
+                },
             )
             weave_call_id = judged["weave_call_id"]
             weave_trace_url = judged["weave_trace_url"]
@@ -684,6 +779,7 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                 ("human_framing", h_framing),
                 ("scorer_note", note),
             ],
+            _grade_is_fresh(existing),
         )
 
         with get_conn() as conn:
@@ -773,6 +869,7 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                 ("bridge_verdict", verdict),
                 ("bridge_note", note),
             ],
+            _grade_is_fresh(existing),
         )
 
         with get_conn() as conn:
@@ -828,15 +925,9 @@ def undo_human_feedback(annotation_id: int) -> dict[str, Any]:
     if client is not None and weave_call_id and fids:
         try:
             call = client.get_call(weave_call_id)
-            for fid in fids:
-                if fid:
-                    try:
-                        call.feedback.purge(str(fid))
-                        purged_in_weave += 1
-                    except Exception:
-                        pass
+            purged_in_weave = _purge_weave_feedback(call, fids, recheck=_grade_is_fresh(row))
         except Exception as exc:
-            logger.debug("Weave feedback purge skipped: %s", redact_secrets(exc))
+            logger.warning("Weave feedback purge skipped: %s", redact_secrets(exc))
 
     with get_conn() as conn:
         conn.execute("DELETE FROM human_annotations WHERE id = ?", (annotation_id,))
@@ -907,26 +998,66 @@ def load_annotations_lookup() -> tuple[dict[int, dict[str, Any]], dict[str, dict
     return surface_by_run, bridge_by_key
 
 
+_ANNOTATION_FIELDS = (
+    "mention_rank_ok",
+    "citation_bucket_ok",
+    "human_framing",
+    "scorer_note",
+    "bridge_verdict",
+    "bridge_note",
+)
+
+
+def _fetch_weave_annotations(client: Any) -> dict[str, list[dict[str, Any]]]:
+    """Human annotations in the Weave project, grouped by the call they were made on.
+
+    Asks Weave for the annotations themselves rather than listing calls and reading their
+    feedback: the number of calls grows with every scan and evaluation, the number of grades
+    does not, and a grade on a call beyond a page limit would otherwise never be seen.
+    """
+    query = {
+        "$expr": {
+            "$in": [
+                {"$getField": "feedback_type"},
+                [{"$literal": f"wandb.annotation.{name}"} for name in _ANNOTATION_FIELDS],
+            ]
+        }
+    }
+    items = sorted(
+        client.get_feedback(query=query, limit=20000),
+        key=lambda fb: str(getattr(fb, "created_at", "") or ""),
+    )
+    by_call: dict[str, list[dict[str, Any]]] = {}
+    for fb in items:
+        call_id = str(getattr(fb, "weave_ref", "") or "").rsplit("/", 1)[-1]
+        if not call_id:
+            continue
+        by_call.setdefault(call_id, []).append(
+            {
+                "id": str(getattr(fb, "id", "") or ""),
+                "feedback_type": str(getattr(fb, "feedback_type", "") or ""),
+                "payload": dict(getattr(fb, "payload", None) or {}),
+            }
+        )
+    return by_call
+
+
 def sync_annotations_from_weave() -> dict[str, int]:
-    """Pulls human annotations entered directly in the W&B Weave UI back into SQLite."""
+    """Pulls human annotations entered directly in the W&B Weave UI back into SQLite.
+
+    The counts are grades that were new or different in Weave. Grades the app pushed there
+    itself come back unchanged and are not counted or rewritten.
+    """
     client = ensure_weave_ready()
     if client is None:
         return {"synced_surface": 0, "synced_bridge": 0}
 
     try:
-        proj_id = client._project_id()
-        calls_iter = client.get_calls(
-            filter={
-                "op_names": [
-                    f"weave:///{proj_id}/op/seo_monitor.judge_surface_answer:*",
-                    f"weave:///{proj_id}/op/seo_monitor.match_search_bridge:*",
-                ]
-            },
-            include_feedback=True,
-            limit=400,
-        )
+        if hasattr(client, "flush"):
+            client.flush()
+        annotations_by_call = _fetch_weave_annotations(client)
     except Exception as exc:
-        logger.warning("Weave get_calls feedback sync skipped: %s", redact_secrets(exc))
+        logger.warning("Weave feedback sync skipped: %s", redact_secrets(exc))
         return {"synced_surface": 0, "synced_bridge": 0}
 
     with get_conn() as conn:
@@ -951,29 +1082,17 @@ def sync_annotations_from_weave() -> dict[str, int]:
     synced_surface = 0
     synced_bridge = 0
 
-    for call in calls_iter:
-        cid = str(getattr(call, "id", "") or "")
-        if not cid:
-            continue
-        summary = getattr(call, "summary", None) or {}
-        fb_list = ((summary.get("weave") or {}).get("feedback")) or []
-        if not fb_list:
-            continue
-
+    for cid, fb_list in annotations_by_call.items():
+        # Oldest first, so when a field was annotated more than once the latest value is kept
         parsed_vals: dict[str, Any] = {}
         fids: list[str] = []
         for fb in fb_list:
-            if not isinstance(fb, dict):
-                continue
-            ftype = str(fb.get("feedback_type") or "")
-            if not ftype.startswith("wandb.annotation."):
-                continue
-            field_name = ftype.removeprefix("wandb.annotation.")
-            val = (fb.get("payload") or {}).get("value")
+            field_name = fb["feedback_type"].removeprefix("wandb.annotation.")
+            val = fb["payload"].get("value")
             if val is not None and val != "":
                 parsed_vals[field_name] = val
-                if fb.get("id"):
-                    fids.append(str(fb["id"]))
+                if fb["id"]:
+                    fids.append(fb["id"])
 
         if not parsed_vals:
             continue
@@ -984,7 +1103,28 @@ def sync_annotations_from_weave() -> dict[str, int]:
             c_ok = parsed_vals.get("citation_bucket_ok")
             h_framing = parsed_vals.get("human_framing")
             note = str(parsed_vals.get("scorer_note") or "")
+            new_m = (1 if m_ok else 0) if isinstance(m_ok, bool) else None
+            new_c = (1 if c_ok else 0) if isinstance(c_ok, bool) else None
+            new_f = h_framing if h_framing in VALID_FRAMINGS else None
+            if new_m is None and new_c is None and new_f is None and not note:
+                continue
             with get_conn() as conn:
+                existing = conn.execute(
+                    "SELECT * FROM human_annotations WHERE target_key = ?", (f"run:{run_id}",)
+                ).fetchone()
+                if (
+                    existing
+                    and (new_m is None or new_m == existing["mention_rank_ok"])
+                    and (new_c is None or new_c == existing["citation_bucket_ok"])
+                    and (new_f is None or new_f == existing["human_framing"])
+                    and (not note or note == existing["note"])
+                ):
+                    # Weave holds the grade the app already has (usually its own, pushed earlier)
+                    conn.execute(
+                        "UPDATE human_annotations SET weave_feedback_ids_json = ? WHERE id = ?",
+                        (json.dumps(fids), int(existing["id"])),
+                    )
+                    continue
                 conn.execute(
                     """
                     INSERT INTO human_annotations (
@@ -1007,9 +1147,9 @@ def sync_annotations_from_weave() -> dict[str, int]:
                         ptxt,
                         cid,
                         json.dumps(fids),
-                        (1 if m_ok else 0) if isinstance(m_ok, bool) else None,
-                        (1 if c_ok else 0) if isinstance(c_ok, bool) else None,
-                        h_framing if h_framing in VALID_FRAMINGS else None,
+                        new_m,
+                        new_c,
+                        new_f,
                         note,
                     ),
                 )
@@ -1022,6 +1162,19 @@ def sync_annotations_from_weave() -> dict[str, int]:
             note = str(parsed_vals.get("bridge_note") or "")
             tkey = make_bridge_target_key(src_txt, mq)
             with get_conn() as conn:
+                existing = conn.execute(
+                    "SELECT * FROM human_annotations WHERE target_key = ?", (tkey,)
+                ).fetchone()
+                if (
+                    existing
+                    and verdict == existing["bridge_verdict"]
+                    and (not note or note == existing["note"])
+                ):
+                    conn.execute(
+                        "UPDATE human_annotations SET weave_feedback_ids_json = ? WHERE id = ?",
+                        (json.dumps(fids), int(existing["id"])),
+                    )
+                    continue
                 conn.execute(
                     """
                     INSERT INTO human_annotations (
@@ -1300,6 +1453,7 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
     active_cal = get_active_calibration()
     brand = get_brand_profile()
     canary_ids = ensure_canary_prompt_ids(12)
+    judge_failures_at_start = _judge_failure_count
 
     with get_conn() as conn:
         surf_ann_rows = conn.execute(
@@ -1610,6 +1764,14 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
                         "after_cited": bool(pa["brand_cited"]),
                     }
                 )
+
+    judge_failures = _judge_failure_count - judge_failures_at_start
+    if judge_failures:
+        raise RuntimeError(
+            f"The framing judge failed on {judge_failures} judgment(s) during this calibration run "
+            f"and the rule-based fallback answered instead ({_judge_last_error}). The comparison is "
+            f"not valid, so no version was created. Fix the judge error and run calibration again."
+        )
 
     # Automatic Regression Gate
     primary_surf_before = holdout_before_acc if holdout_before_acc is not None else surf_before_acc
@@ -2096,6 +2258,8 @@ def get_weave_calibration_state() -> dict[str, Any]:
     active = get_active_calibration()
     versions = list_calibration_versions()
     annotations = list_human_annotations(limit=60)
+    with get_conn() as conn:
+        annotation_total = int(conn.execute("SELECT COUNT(*) AS c FROM human_annotations").fetchone()["c"])
     canary_ids = ensure_canary_prompt_ids(12)
     urls = get_weave_urls()
     return {
@@ -2106,7 +2270,8 @@ def get_weave_calibration_state() -> dict[str, Any]:
         "versions": versions,
         # Live human domain corrections; the same under every calibration version
         "domain_overrides": get_domain_overrides(),
-        "annotation_count": len(annotations),
+        # `annotations` is only the latest page; the count covers all grades
+        "annotation_count": annotation_total,
         "annotations": annotations,
         "canary_prompt_ids": canary_ids,
     }
