@@ -11,7 +11,7 @@ It connects **3 live AI search surfaces** (**Google AI Overviews**, **Google AI 
 ### 1. Three Integrations Power Everything
 - **`OPENAI_API_KEY`**:
   - Runs web-grounded prompts via the OpenAI Responses API (`tools=[{"type": "web_search"}]`), capturing inline `url_citation` links **and** the hidden `web_search_call` **fan-out queries** the model executed.
-  - Embeds top Search Console queries, prompts, and fan-out strings into SQLite (`text-embedding-3-small`) for semantic matching, and powers 1-click GSC-to-Prompt synthesis.
+  - Embeds every Search Console query (up to 20,000 by impressions), prompts, and fan-out strings into SQLite (`text-embedding-3-small`) for semantic matching, and powers 1-click GSC-to-Prompt synthesis.
   - **API-vs-UI Caveat**: OpenAI's Responses API `web_search` tool is an official API proxy, *not* a headless scrape of consumer ChatGPT. Consumer ChatGPT UI answers can differ due to account memory, model routing, and UI-layer reranking—treat this surface as directional retrieval and citation monitoring.
 - **`SERPAPI_KEY`**:
   - Captures real consumer **Google AI Overviews** (including `<60s` `page_token` follow-ups and `google.com/goto` redirect unwrapping), **Google AI Mode**, plus **Organic Top-10 results**, **People Also Ask**, **Related Searches**, and **SERP feature presence**.

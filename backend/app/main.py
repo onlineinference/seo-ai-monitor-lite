@@ -37,6 +37,7 @@ from app.bridge import (
     bulk_upsert_prompts,
     compute_opportunities,
     ensure_semantic_embeddings,
+    get_embedding_status,
     get_keyword_bridge,
     get_prompt_detail,
     list_prompts_matrix,
@@ -116,7 +117,14 @@ def _find_static_dist() -> Path | None:
 async def api_lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
     ensure_weave_ready()
-    yield
+    # Fill in vectors missing from an earlier run without delaying startup
+    embed_task = asyncio.create_task(ensure_semantic_embeddings())
+    _active_tasks.add(embed_task)
+    embed_task.add_done_callback(_active_tasks.discard)
+    try:
+        yield
+    finally:
+        embed_task.cancel()
 
 
 lifespan = combine_lifespans(api_lifespan, mcp_app.lifespan)
@@ -283,6 +291,7 @@ async def api_status() -> dict[str, Any]:
         "openai_model": s.openai_model,
         "gsc_row_count": int(gsc_cnt),
         "gsc_data_mode": get_gsc_data_mode(),
+        "embedding_status": get_embedding_status(),
         "prompt_count": int(prompt_cnt),
         "persistent_volume": s.using_persistent_volume,
         "auth_enabled": bool(s.app_password.strip()),

@@ -150,6 +150,7 @@ export function OpportunitiesSyncTab({
   });
 
   const opportunities = oppsData?.opportunities || [];
+  const embedding = status.embedding_status;
 
   return (
     <div className="space-y-6">
@@ -170,6 +171,19 @@ export function OpportunitiesSyncTab({
             <span className="text-[11px] text-slate-400 font-mono">
               {status.gsc_row_count.toLocaleString()} rows stored
             </span>
+            {embedding && embedding.gsc_queries_total > 0 && (
+              <span
+                title="Search Console queries with a stored embedding. Queries without one can only be matched on shared words."
+                className={`text-[11px] font-mono ${
+                  embedding.gsc_queries_embedded < embedding.gsc_queries_total
+                    ? "text-amber-300"
+                    : "text-slate-400"
+                }`}
+              >
+                · {embedding.gsc_queries_embedded.toLocaleString()} /{" "}
+                {embedding.gsc_queries_total.toLocaleString()} queries embedded
+              </span>
+            )}
             <span
               className={`inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-md border ${
                 status.gsc_api_configured
@@ -189,6 +203,17 @@ export function OpportunitiesSyncTab({
             </span>
           </div>
         </div>
+
+        {embedding?.last_error && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+            <strong>Embedding incomplete:</strong> {embedding.last_error}. Missing texts are retried on the next sync, scan, or restart.
+          </div>
+        )}
+        {embedding && !embedding.last_error && embedding.gsc_queries_total > embedding.gsc_query_limit && (
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+            Only the top {embedding.gsc_query_limit.toLocaleString()} queries by impressions are embedded. The rest are matched on shared words only.
+          </div>
+        )}
 
         {!status.gsc_api_configured && (
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 text-xs text-slate-300 space-y-1">

@@ -50,6 +50,12 @@ export interface ApiStatus {
   openai_model: string;
   gsc_row_count: number;
   gsc_data_mode: GscDataMode;
+  embedding_status?: {
+    gsc_queries_total: number;
+    gsc_queries_embedded: number;
+    gsc_query_limit: number;
+    last_error: string;
+  };
   prompt_count: number;
   persistent_volume?: boolean;
   auth_enabled?: boolean;

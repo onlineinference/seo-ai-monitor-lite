@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
+import logging
 import math
 import re
 from collections import Counter
@@ -11,7 +13,7 @@ from typing import Any
 import numpy as np
 from openai import AsyncOpenAI
 
-from app.config import get_settings
+from app.config import get_settings, redact_secrets
 from app.db import get_active_calibration, get_brand_profile, get_conn, jloads
 from app.gsc import get_gsc_data_mode
 from app.weave_ops import (
@@ -62,6 +64,16 @@ def _token_similarity(a: str, b: str) -> float:
     return _token_similarity_sets(_content_tokens(a), _content_tokens(b))
 
 
+logger = logging.getLogger(__name__)
+
+# Safety bound on how many GSC queries get a vector (highest impressions first). Each vector
+# costs roughly 8 KB on disk and 12 KB in memory, so this keeps a very large property from
+# exhausting a small container. Coverage against this bound is reported by get_embedding_status().
+EMBED_MAX_GSC_QUERIES = 20_000
+EMBED_BATCH_SIZE = 250
+EMBED_CONCURRENCY = 4
+_EMBED_LAST_ERROR = ""
+
 _EMBED_CACHE: tuple[tuple[Any, ...], dict[str, np.ndarray]] | None = None
 _PAIR_MAP_CACHE: tuple[
     tuple[Any, ...],
@@ -83,6 +95,10 @@ def _full_bridge_stamp() -> tuple[Any, ...]:
         ).fetchone()
         t_row = conn.execute("SELECT COUNT(*) AS c FROM bridge_match_traces").fetchone()
         b_row = conn.execute("SELECT updated_at FROM brand_profile WHERE id = 1").fetchone()
+        # Matches depend on stored vectors, so newly embedded texts must invalidate the rollup
+        e_row = conn.execute(
+            "SELECT COUNT(*) AS c, MAX(updated_at) AS m FROM text_embeddings"
+        ).fetchone()
     return (
         g_stamp,
         int(p_row["c"] or 0),
@@ -97,6 +113,8 @@ def _full_bridge_stamp() -> tuple[Any, ...]:
         float(cal["min_token_score"]),
         float(cal["embedding_veto_floor"]),
         str(b_row["updated_at"] if b_row else ""),
+        int(e_row["c"] or 0),
+        str(e_row["m"] or ""),
     )
 
 
@@ -168,8 +186,35 @@ def compute_pair_embedding_cosine(text_a: str, text_b: str) -> float | None:
     return None
 
 
-async def ensure_semantic_embeddings(max_gsc_queries: int = 500) -> int:
-    """Embeds top GSC queries + tracked prompts + observed web_search fan-out strings into text_embeddings."""
+def get_embedding_status() -> dict[str, Any]:
+    """How many distinct GSC queries have a stored vector, plus the last embedding failure."""
+    with get_conn() as conn:
+        total = conn.execute(
+            "SELECT COUNT(DISTINCT normalized_query) AS c FROM gsc_rows WHERE normalized_query != ''"
+        ).fetchone()["c"]
+        embedded = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM text_embeddings t
+            WHERE EXISTS (SELECT 1 FROM gsc_rows g WHERE g.normalized_query = t.normalized_text)
+            """
+        ).fetchone()["c"]
+    return {
+        "gsc_queries_total": int(total or 0),
+        "gsc_queries_embedded": int(embedded or 0),
+        "gsc_query_limit": EMBED_MAX_GSC_QUERIES,
+        "last_error": _EMBED_LAST_ERROR,
+    }
+
+
+async def ensure_semantic_embeddings(max_gsc_queries: int = EMBED_MAX_GSC_QUERIES) -> int:
+    """Embeds GSC queries + tracked prompts + observed web_search fan-out strings into text_embeddings.
+
+    Only texts without a stored vector are sent, so repeat calls are cheap and the next call
+    after a failed batch picks up whatever is still missing. Failures do not raise, because
+    callers run this after their own work has already succeeded; they are logged and reported
+    through get_embedding_status() instead.
+    """
+    global _EMBED_LAST_ERROR
     settings = get_settings()
     if not settings.openai_api_key:
         return 0
@@ -211,37 +256,53 @@ async def ensure_semantic_embeddings(max_gsc_queries: int = 500) -> int:
                 candidates[s.lower()] = s
 
     if not candidates:
+        _EMBED_LAST_ERROR = ""
         return 0
 
-    all_items = list(candidates.items())[:1200]
-    total_inserted = 0
-    try:
-        client = AsyncOpenAI(api_key=settings.openai_api_key)
-        for offset in range(0, len(all_items), 200):
-            batch = all_items[offset : offset + 200]
+    all_items = list(candidates.items())
+    batches = [
+        all_items[offset : offset + EMBED_BATCH_SIZE]
+        for offset in range(0, len(all_items), EMBED_BATCH_SIZE)
+    ]
+    client = AsyncOpenAI(api_key=settings.openai_api_key)
+    slots = asyncio.Semaphore(EMBED_CONCURRENCY)
+
+    async def _embed_batch(batch: list[tuple[str, str]]) -> int:
+        async with slots:
             resp = await client.embeddings.create(
                 model="text-embedding-3-small",
                 input=[orig for _, orig in batch],
             )
-            inserts = [
-                (norm_k, np.asarray(emb_item.embedding, dtype=np.float32).tobytes())
-                for (norm_k, _), emb_item in zip(batch, resp.data)
-            ]
-            with get_conn() as conn:
-                conn.executemany(
-                    """
-                    INSERT INTO text_embeddings (normalized_text, vector_blob, updated_at)
-                    VALUES (?, ?, datetime('now'))
-                    ON CONFLICT(normalized_text) DO UPDATE SET
-                        vector_blob = excluded.vector_blob,
-                        updated_at = datetime('now')
-                    """,
-                    inserts,
-                )
-            total_inserted += len(inserts)
-        return total_inserted
-    except Exception:
-        return total_inserted
+        inserts = [
+            (norm_k, np.asarray(emb_item.embedding, dtype=np.float32).tobytes())
+            for (norm_k, _), emb_item in zip(batch, resp.data)
+        ]
+        with get_conn() as conn:
+            conn.executemany(
+                """
+                INSERT INTO text_embeddings (normalized_text, vector_blob, updated_at)
+                VALUES (?, ?, datetime('now'))
+                ON CONFLICT(normalized_text) DO UPDATE SET
+                    vector_blob = excluded.vector_blob,
+                    updated_at = datetime('now')
+                """,
+                inserts,
+            )
+        return len(inserts)
+
+    # One failed batch must not discard the others, so collect outcomes instead of raising
+    results = await asyncio.gather(*(_embed_batch(b) for b in batches), return_exceptions=True)
+    total_inserted = sum(r for r in results if isinstance(r, int))
+    failures = [r for r in results if isinstance(r, BaseException)]
+    if failures:
+        missed = len(all_items) - total_inserted
+        _EMBED_LAST_ERROR = (
+            f"{missed} of {len(all_items)} texts were not embedded: {redact_secrets(failures[0])}"
+        )
+        logger.warning("Embedding incomplete: %s", _EMBED_LAST_ERROR)
+    else:
+        _EMBED_LAST_ERROR = ""
+    return total_inserted
 
 
 def _load_query_page_pair_maps() -> tuple[

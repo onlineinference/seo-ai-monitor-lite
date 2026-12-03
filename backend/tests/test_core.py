@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import numpy as np
@@ -648,6 +649,64 @@ def test_gsc_match_index_deterministic_idf_and_impressions_tiebreak(
     m_rental = idx.match("outer banks rentals weekly")
     assert m_rental is not None
     assert m_rental["query"] == "outer banks rentals"
+
+
+@pytest.mark.asyncio
+async def test_embeddings_cover_all_gsc_queries_and_report_failed_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import bridge as bridge_mod
+    from app.db import init_db
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "coverage.db"))
+    monkeypatch.setattr(settings, "openai_api_key", "sk-test-not-real")
+    monkeypatch.setattr(bridge_mod, "_EMBED_LAST_ERROR", "")
+    init_db()
+
+    total = 620  # more than the previous 500-query cap, and three batches of 250
+    with get_conn() as conn:
+        conn.executemany(
+            """
+            INSERT INTO gsc_rows (date, query, normalized_query, page_url, canonical_url, impressions)
+            VALUES ('2026-11-01', ?, ?, 'https://x.test/', 'https://x.test/', ?)
+            """,
+            [(f"query {i}", f"query {i}", total - i) for i in range(total)],
+        )
+
+    failing_text = ["query 300"]
+
+    class _FakeEmbeddings:
+        async def create(self, *, model: str, input: list[str]) -> SimpleNamespace:
+            if failing_text and failing_text[0] in input:
+                raise RuntimeError("rate limited")
+            return SimpleNamespace(
+                data=[SimpleNamespace(embedding=[1.0, 0.0, 0.0]) for _ in input]
+            )
+
+    class _FakeOpenAI:
+        def __init__(self, **_kwargs: object) -> None:
+            self.embeddings = _FakeEmbeddings()
+
+    monkeypatch.setattr(bridge_mod, "AsyncOpenAI", _FakeOpenAI)
+
+    # 1. One of three batches fails: the other two are kept and the failure is reported
+    stamp_before = bridge_mod._full_bridge_stamp()
+    assert await bridge_mod.ensure_semantic_embeddings() == 370
+    status = bridge_mod.get_embedding_status()
+    assert status["gsc_queries_total"] == total
+    assert status["gsc_queries_embedded"] == 370
+    assert "250 of 620" in status["last_error"]
+    assert "rate limited" in status["last_error"]
+    # New vectors change matches, so the cached bridge rollup must be invalidated
+    assert bridge_mod._full_bridge_stamp() != stamp_before
+
+    # 2. The next call embeds only what is missing and clears the error
+    failing_text.clear()
+    assert await bridge_mod.ensure_semantic_embeddings() == 250
+    status = bridge_mod.get_embedding_status()
+    assert status["gsc_queries_embedded"] == total
+    assert status["last_error"] == ""
 
 
 
