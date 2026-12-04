@@ -1182,6 +1182,95 @@ def test_purging_a_grade_saved_moments_ago_is_rechecked(
     assert weave_ops._grade_is_fresh(None) is False
 
 
+def test_changing_the_weave_project_clears_stored_weave_links_and_keeps_the_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.weave_ops as weave_ops
+    from app.db import get_app_state, init_db, set_app_state
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "switch.db"))
+    monkeypatch.setattr(settings, "wandb_api_key", "wandb-test-not-real")
+    monkeypatch.setattr(settings, "wandb_entity", "acme")
+    monkeypatch.setattr(settings, "wandb_run_entity", "")
+    monkeypatch.setattr(settings, "wandb_project", "monitor")
+    init_db()
+    old_url = "https://wandb.ai/acme/monitor/r/call/call-run"
+    with get_conn() as conn:
+        conn.execute("INSERT INTO prompts (prompt_text) VALUES ('best widget makers')")
+        conn.execute(
+            """
+            INSERT INTO prompt_runs (prompt_id, surface, raw_markdown, brand_mentioned, framing, weave_call_id, weave_trace_url)
+            VALUES (1, 'chatgpt', 'My Brand is fine.', 1, 'neutral_mention', 'call-run', ?)
+            """,
+            (old_url,),
+        )
+        conn.execute(
+            """
+            INSERT INTO bridge_match_traces (source_norm, normalized_query, source_text, matched_query, weave_call_id)
+            VALUES ('widget makers near me', 'widget makers', 'widget makers near me', 'widget makers', 'call-bridge')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO human_annotations (target_type, target_key, prompt_run_id, human_framing, note,
+                                           weave_call_id, weave_feedback_ids_json, updated_at)
+            VALUES ('surface_run', 'run:1', 1, 'viable_alternative', 'Kept.', 'call-run', '["fb-1"]', '2026-01-05 00:00:00')
+            """
+        )
+    set_app_state("cohort_dataset_refs", {"abc": "weave:///acme/monitor/object/cohort:1"})
+    set_app_state("canary_prompt_ids", [1])
+
+    def _links() -> tuple:
+        with get_conn() as conn:
+            run = conn.execute("SELECT weave_call_id, weave_trace_url, framing FROM prompt_runs").fetchone()
+            grade = conn.execute("SELECT * FROM human_annotations").fetchone()
+            traces = conn.execute("SELECT COUNT(*) AS c FROM bridge_match_traces").fetchone()["c"]
+        return tuple(run), dict(grade), traces
+
+    # First start on an existing database: the project is read off a stored link and recorded
+    assert weave_ops.reconcile_weave_project() is None
+    assert get_app_state("weave_project") == "acme/monitor"
+    assert _links()[0] == ("call-run", old_url, "neutral_mention")
+    assert _links()[2] == 1
+
+    # Without a W&B key nothing is touched, whatever the project name says
+    monkeypatch.setattr(settings, "wandb_project", "monitor-article")
+    monkeypatch.setattr(settings, "wandb_api_key", "")
+    assert weave_ops.reconcile_weave_project() is None
+    assert _links()[2] == 1
+
+    # Pointed at a new project: links go, data stays
+    monkeypatch.setattr(settings, "wandb_api_key", "wandb-test-not-real")
+    summary = weave_ops.reconcile_weave_project()
+    assert summary == {
+        "from_project": "acme/monitor",
+        "to_project": "acme/monitor-article",
+        "runs_unlinked": 1,
+        "bridge_traces_removed": 1,
+        "grades_unlinked": 1,
+    }
+    run, grade, traces = _links()
+    assert run == ("", "", "neutral_mention")
+    assert traces == 0
+    assert (grade["human_framing"], grade["note"], grade["weave_call_id"]) == ("viable_alternative", "Kept.", "")
+    assert grade["weave_feedback_ids_json"] == "[]"
+    assert grade["updated_at"] == "2026-01-05 00:00:00"
+    assert get_app_state("cohort_dataset_refs") == {}
+    assert get_app_state("canary_prompt_ids") == [1]
+    assert get_app_state("weave_project") == "acme/monitor-article"
+    assert get_app_state("weave_project_switch") == summary
+
+    # The next start changes nothing
+    assert weave_ops.reconcile_weave_project() is None
+
+    # A setup without an entity is the same project as its recorded 'entity/project' form
+    set_app_state("weave_project", "someone/monitor-article")
+    monkeypatch.setattr(settings, "wandb_entity", "")
+    assert weave_ops.reconcile_weave_project() is None
+    assert get_app_state("weave_project_switch") == summary
+
+
 def test_gsc_match_index_deterministic_idf_and_impressions_tiebreak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

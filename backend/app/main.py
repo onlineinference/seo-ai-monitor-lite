@@ -75,6 +75,7 @@ from app.weave_ops import (
     get_weave_urls,
     list_weave_disagreements,
     log_cohort_weave_evaluation,
+    reconcile_weave_project,
     record_human_feedback,
     rejudge_unjudged_framing,
     run_calibration_cycle,
@@ -118,6 +119,8 @@ def _find_static_dist() -> Path | None:
 @asynccontextmanager
 async def api_lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
+    # Before anything is logged: a changed WANDB_PROJECT makes stored Weave links stale
+    reconcile_weave_project()
     ensure_weave_ready()
     # Fill in vectors missing from an earlier run without delaying startup
     embed_task = asyncio.create_task(ensure_semantic_embeddings())
@@ -286,6 +289,7 @@ async def api_status() -> dict[str, Any]:
         "weave_configured": bool(s.wandb_api_key.strip()),
         "weave_project": s.weave_project_path,
         "weave_urls": get_weave_urls(),
+        "weave_project_switch": get_app_state("weave_project_switch"),
         "active_calibration_version": int(cal["version_id"]),
         "active_calibration_label": str(cal["label"]),
         "annotation_count": int(ann_cnt),

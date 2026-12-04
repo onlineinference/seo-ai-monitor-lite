@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any
@@ -104,6 +105,78 @@ def _weave_project_id(client: Any) -> str:
         if isinstance(val, str) and val.strip():
             return val.strip()
     return get_settings().weave_project_path
+
+
+def _same_weave_project(a: str, b: str) -> bool:
+    """Compares two 'entity/project' paths; when either has no entity, only the project is compared."""
+    a, b = a.strip().strip("/"), b.strip().strip("/")
+    if "/" in a and "/" in b:
+        return a == b
+    return a.rsplit("/", 1)[-1] == b.rsplit("/", 1)[-1]
+
+
+def reconcile_weave_project() -> dict[str, Any] | None:
+    """Drops stored links into Weave when the app has been pointed at a different Weave project.
+
+    Runs, grades and bridge traces each keep the id of the Weave call they were logged to. Those
+    ids mean nothing in another project: feedback pushed to them is lost and the "Rate in Weave"
+    links open the old project. So when WANDB_PROJECT changes, the links are cleared and each
+    item is logged afresh in the new project the next time it is traced or graded. The data
+    itself (runs, grades, calibration versions, the pinned canary prompts) is kept, and nothing
+    in the old Weave project is deleted.
+
+    Returns a summary when a switch was handled, otherwise None.
+    """
+    settings = get_settings()
+    if not settings.wandb_api_key.strip():
+        return None
+    configured = settings.weave_project_path
+
+    stored = get_app_state("weave_project")
+    recorded = stored
+    if not recorded:
+        # Databases from before the project was recorded: read it off a stored trace link
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT weave_trace_url AS url FROM prompt_runs WHERE weave_trace_url != ''
+                UNION ALL
+                SELECT weave_trace_url AS url FROM bridge_match_traces WHERE weave_trace_url != ''
+                LIMIT 1
+                """
+            ).fetchone()
+        found = re.search(r"wandb\.ai/([^/?#]+/[^/?#]+)/", str(row["url"])) if row else None
+        recorded = found.group(1) if found else ""
+
+    if not recorded or _same_weave_project(str(recorded), configured):
+        if stored != configured:
+            set_app_state("weave_project", configured)
+        return None
+
+    with get_conn() as conn:
+        runs = conn.execute(
+            "UPDATE prompt_runs SET weave_call_id = '', weave_trace_url = '' "
+            "WHERE weave_call_id != '' OR weave_trace_url != ''"
+        ).rowcount
+        traces = conn.execute("DELETE FROM bridge_match_traces").rowcount
+        # updated_at is left alone: the grade itself has not changed
+        grades = conn.execute(
+            "UPDATE human_annotations SET weave_call_id = '', weave_feedback_ids_json = '[]' "
+            "WHERE weave_call_id != '' OR weave_feedback_ids_json NOT IN ('', '[]')"
+        ).rowcount
+    # An empty map (not a missing key) so the pin is not read back from an old version row
+    set_app_state("cohort_dataset_refs", {})
+    set_app_state("weave_project", configured)
+    summary = {
+        "from_project": str(recorded),
+        "to_project": configured,
+        "runs_unlinked": int(runs),
+        "bridge_traces_removed": int(traces),
+        "grades_unlinked": int(grades),
+    }
+    set_app_state("weave_project_switch", summary)
+    logger.warning("Weave project changed, stored Weave links cleared: %s", summary)
+    return summary
 
 
 def get_weave_urls() -> dict[str, str]:
