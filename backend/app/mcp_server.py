@@ -302,7 +302,7 @@ async def submit_weave_feedback(
     bridge_verdict: str | None = None,
     note: str = "",
 ) -> dict[str, Any]:
-    """Submit a human rating to W&B Weave + SQLite for a surface_run or bridge_match (immediately suppressing wrong_intent matches or fixing domain categories)."""
+    """Suggest a grade for a surface_run or bridge_match. It is stored as an agent suggestion (source 'mcp'): it does not change what the app shows, is not used for calibration, and cannot replace a grade a person has made. A person confirms it by grading the same item in the app or in W&B Weave."""
     dom_ov: dict[str, str] = {}
     if domain_override_domain.strip() and domain_override_category.strip():
         dom_ov[domain_override_domain.strip()] = domain_override_category.strip()
@@ -318,14 +318,15 @@ async def submit_weave_feedback(
             "candidate_query": matched_gsc_query,
             "bridge_verdict": bridge_verdict,
             "note": note,
+            "source": "mcp",
         }
     )
 
 
 @mcp.tool()
-async def run_weave_calibration(force_promote: bool = False) -> dict[str, Any]:
-    """Sync human ratings from W&B Weave, evaluate Active vK vs Candidate vK+1 on Golden + Holdout + Canary sets, and promote if non-regressing."""
-    return await run_calibration_cycle(force_promote=force_promote)
+async def run_weave_calibration() -> dict[str, Any]:
+    """Sync human grades from W&B Weave, score the active judge and matcher against them, and adopt new judge examples or bridge thresholds only where they measurably agree with people more on held-out grades. Overriding the gate is left to a person in the app."""
+    return await run_calibration_cycle()
 
 
 @mcp.tool()

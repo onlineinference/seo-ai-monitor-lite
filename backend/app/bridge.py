@@ -8,6 +8,7 @@ import logging
 import math
 import re
 from collections import Counter
+from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
@@ -124,6 +125,9 @@ def _gsc_data_stamp() -> tuple[Any, ...]:
         g_row = conn.execute(
             "SELECT COUNT(*) AS c, MAX(rowid) AS m, COALESCE(SUM(impressions), 0) AS si FROM gsc_rows"
         ).fetchone()
+        gq_row = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(impressions), 0) AS si FROM gsc_query_rows"
+        ).fetchone()
         ks_row = conn.execute(
             "SELECT COUNT(*) AS c, MAX(updated_at) AS m FROM keyword_signals"
         ).fetchone()
@@ -132,6 +136,8 @@ def _gsc_data_stamp() -> tuple[Any, ...]:
         int(g_row["c"] or 0),
         int(g_row["m"] or 0),
         int(g_row["si"] or 0),
+        int(gq_row["c"] or 0),
+        int(gq_row["si"] or 0),
         int(ks_row["c"] or 0),
         str(ks_row["m"] or ""),
     )
@@ -305,6 +311,77 @@ async def ensure_semantic_embeddings(max_gsc_queries: int = EMBED_MAX_GSC_QUERIE
     return total_inserted
 
 
+# Period-over-period comparisons use the most recent N days against the N days before them,
+# anchored on the latest synced date. N is half the synced span, capped here, and a whole
+# number of weeks once there are two weeks on each side (so both periods hold the same mix of
+# weekdays). Totals shown next to the comparison cover the same two periods and nothing older,
+# however much history has accumulated.
+COMPARISON_MAX_DAYS = 28
+
+
+def get_comparison_window() -> dict[str, Any]:
+    """The two periods every GSC total and period-over-period figure is computed over.
+
+    Dates are inclusive ISO strings. With no data, or a single day of it, there is nothing to
+    compare: days_per_period is 0 and prev_end is empty.
+    """
+    with get_conn() as conn:
+        row = conn.execute("SELECT MIN(date) AS lo, MAX(date) AS hi FROM gsc_rows").fetchone()
+    if not row or not row["hi"]:
+        return {"start": "", "prev_end": "", "curr_start": "", "end": "", "days_per_period": 0}
+    lo = date.fromisoformat(str(row["lo"])[:10])
+    hi = date.fromisoformat(str(row["hi"])[:10])
+    half = min(COMPARISON_MAX_DAYS, ((hi - lo).days + 1) // 2)
+    if half >= 14:
+        half -= half % 7
+    if half < 1:
+        return {
+            "start": hi.isoformat(),
+            "prev_end": "",
+            "curr_start": hi.isoformat(),
+            "end": hi.isoformat(),
+            "days_per_period": 0,
+        }
+    curr_start = hi - timedelta(days=half - 1)
+    return {
+        "start": (hi - timedelta(days=2 * half - 1)).isoformat(),
+        "prev_end": (curr_start - timedelta(days=1)).isoformat(),
+        "curr_start": curr_start.isoformat(),
+        "end": hi.isoformat(),
+        "days_per_period": half,
+    }
+
+
+def get_query_metrics_source() -> str:
+    """'property' when query totals come from the date x query sync, else 'page_rows'.
+
+    'page_rows' means the property-level pull does not cover the current window (the demo
+    project, or data synced before that pull existed), so query totals are summed from by-page
+    rows and overstate impressions wherever two of the site's URLs showed for one search.
+
+    The property-level rows are used only when they span every date the by-page rows have in
+    the window. A shorter sync on top of older by-page rows covers just the recent part; using
+    it would leave the earlier period with no query impressions at all, and every
+    period-over-period figure would compare against zero.
+    """
+    win = get_comparison_window()
+    if not win["end"]:
+        return "page_rows"
+    with get_conn() as conn:
+        page_span = conn.execute(
+            "SELECT MIN(date) AS lo, MAX(date) AS hi FROM gsc_rows WHERE date >= ? AND date <= ?",
+            (win["start"], win["end"]),
+        ).fetchone()
+        query_span = conn.execute(
+            "SELECT MIN(date) AS lo, MAX(date) AS hi FROM gsc_query_rows WHERE date >= ? AND date <= ?",
+            (win["start"], win["end"]),
+        ).fetchone()
+    if not query_span["lo"] or not page_span["lo"]:
+        return "page_rows"
+    covers_window = query_span["lo"] <= page_span["lo"] and query_span["hi"] >= page_span["hi"]
+    return "property" if covers_window else "page_rows"
+
+
 def _load_query_page_pair_maps() -> tuple[
     dict[str, list[dict[str, Any]]],
     dict[str, list[dict[str, Any]]],
@@ -315,6 +392,7 @@ def _load_query_page_pair_maps() -> tuple[
     if _PAIR_MAP_CACHE is not None and _PAIR_MAP_CACHE[0] == stamp:
         return _PAIR_MAP_CACHE[1]
 
+    win = get_comparison_window()
     with get_conn() as conn:
         pair_rows = conn.execute(
             """
@@ -329,10 +407,11 @@ def _load_query_page_pair_maps() -> tuple[
                     AVG(position)
                 ) AS weighted_pos
             FROM gsc_rows
-            WHERE canonical_url != ''
+            WHERE canonical_url != '' AND date >= ? AND date <= ?
             GROUP BY normalized_query, canonical_url
             ORDER BY impressions DESC
-            """
+            """,
+            (win["start"], win["end"]),
         ).fetchall()
 
     pages_by_query: dict[str, list[dict[str, Any]]] = {}
@@ -379,19 +458,13 @@ def _load_aggregated_gsc_queries(
     if pages_by_query is None:
         pages_by_query, _ = _load_query_page_pair_maps()
 
+    win = get_comparison_window()
+    # Query totals come from the property-level rows when they have been synced. Summing the
+    # by-page rows instead counts one search once per URL of the site that appeared for it.
+    source_table = "gsc_query_rows" if get_query_metrics_source() == "property" else "gsc_rows"
     with get_conn() as conn:
-        distinct_dates = [
-            str(r["date"])
-            for r in conn.execute("SELECT DISTINCT date FROM gsc_rows ORDER BY date ASC").fetchall()
-        ]
-        mid_date = (
-            distinct_dates[len(distinct_dates) // 2 - 1]
-            if len(distinct_dates) >= 2
-            else ""
-        )
-
         rows = conn.execute(
-            """
+            f"""
             SELECT
                 g.query,
                 g.normalized_query,
@@ -399,12 +472,12 @@ def _load_aggregated_gsc_queries(
                 SUM(g.impressions) AS impressions,
                 SUM(g.position * g.impressions) / NULLIF(SUM(g.impressions), 0) AS weighted_pos,
                 AVG(g.position) AS fallback_pos,
-                SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.clicks ELSE 0 END) AS prev_clicks,
-                SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.impressions ELSE 0 END) AS prev_imps,
-                SUM(CASE WHEN ? != '' AND g.date <= ? THEN g.position * g.impressions ELSE 0 END) AS prev_pos_num,
-                SUM(CASE WHEN ? != '' AND g.date > ? THEN g.clicks ELSE 0 END) AS curr_clicks,
-                SUM(CASE WHEN ? != '' AND g.date > ? THEN g.impressions ELSE 0 END) AS curr_imps,
-                SUM(CASE WHEN ? != '' AND g.date > ? THEN g.position * g.impressions ELSE 0 END) AS curr_pos_num,
+                SUM(CASE WHEN :prev_end != '' AND g.date <= :prev_end THEN g.clicks ELSE 0 END) AS prev_clicks,
+                SUM(CASE WHEN :prev_end != '' AND g.date <= :prev_end THEN g.impressions ELSE 0 END) AS prev_imps,
+                SUM(CASE WHEN :prev_end != '' AND g.date <= :prev_end THEN g.position * g.impressions ELSE 0 END) AS prev_pos_num,
+                SUM(CASE WHEN :prev_end != '' AND g.date > :prev_end THEN g.clicks ELSE 0 END) AS curr_clicks,
+                SUM(CASE WHEN :prev_end != '' AND g.date > :prev_end THEN g.impressions ELSE 0 END) AS curr_imps,
+                SUM(CASE WHEN :prev_end != '' AND g.date > :prev_end THEN g.position * g.impressions ELSE 0 END) AS curr_pos_num,
                 ks.has_ai_overview,
                 ks.aio_brand_cited,
                 ks.aio_brand_mentioned,
@@ -414,19 +487,13 @@ def _load_aggregated_gsc_queries(
                 ks.related_searches_json,
                 ks.autocomplete_json,
                 ks.serp_features_json
-            FROM gsc_rows g
+            FROM {source_table} g
             LEFT JOIN keyword_signals ks ON ks.normalized_query = g.normalized_query
+            WHERE g.date >= :start AND g.date <= :end
             GROUP BY g.normalized_query
             ORDER BY impressions DESC
             """,
-            (
-                mid_date, mid_date,
-                mid_date, mid_date,
-                mid_date, mid_date,
-                mid_date, mid_date,
-                mid_date, mid_date,
-                mid_date, mid_date,
-            ),
+            {"prev_end": win["prev_end"], "start": win["start"], "end": win["end"]},
         ).fetchall()
 
     out: list[dict[str, Any]] = []
@@ -489,16 +556,8 @@ def _load_aggregated_gsc_pages() -> list[dict[str, Any]]:
     if _GSC_PAGE_CACHE is not None and _GSC_PAGE_CACHE[0] == stamp:
         return _GSC_PAGE_CACHE[1]
 
+    win = get_comparison_window()
     with get_conn() as conn:
-        distinct_dates = [
-            str(r["date"])
-            for r in conn.execute("SELECT DISTINCT date FROM gsc_rows ORDER BY date ASC").fetchall()
-        ]
-        mid_date = (
-            distinct_dates[len(distinct_dates) // 2 - 1]
-            if len(distinct_dates) >= 2
-            else ""
-        )
         rows = conn.execute(
             """
             SELECT
@@ -509,21 +568,16 @@ def _load_aggregated_gsc_pages() -> list[dict[str, Any]]:
                     SUM(position * impressions) / NULLIF(SUM(impressions), 0),
                     AVG(position)
                 ) AS avg_position,
-                SUM(CASE WHEN ? != '' AND date <= ? THEN clicks ELSE 0 END) AS prev_clicks,
-                SUM(CASE WHEN ? != '' AND date <= ? THEN impressions ELSE 0 END) AS prev_imps,
-                SUM(CASE WHEN ? != '' AND date > ? THEN clicks ELSE 0 END) AS curr_clicks,
-                SUM(CASE WHEN ? != '' AND date > ? THEN impressions ELSE 0 END) AS curr_imps
+                SUM(CASE WHEN :prev_end != '' AND date <= :prev_end THEN clicks ELSE 0 END) AS prev_clicks,
+                SUM(CASE WHEN :prev_end != '' AND date <= :prev_end THEN impressions ELSE 0 END) AS prev_imps,
+                SUM(CASE WHEN :prev_end != '' AND date > :prev_end THEN clicks ELSE 0 END) AS curr_clicks,
+                SUM(CASE WHEN :prev_end != '' AND date > :prev_end THEN impressions ELSE 0 END) AS curr_imps
             FROM gsc_rows
-            WHERE canonical_url != ''
+            WHERE canonical_url != '' AND date >= :start AND date <= :end
             GROUP BY canonical_url
             ORDER BY impressions DESC
             """,
-            (
-                mid_date, mid_date,
-                mid_date, mid_date,
-                mid_date, mid_date,
-                mid_date, mid_date,
-            ),
+            {"prev_end": win["prev_end"], "start": win["start"], "end": win["end"]},
         ).fetchall()
     out = [dict(r) for r in rows]
     _GSC_PAGE_CACHE = (stamp, out)
@@ -880,9 +934,12 @@ def _latest_runs_by_prompt() -> dict[int, dict[str, dict[str, Any]]]:
             "rank_display": r["rank_display"],
             "brand_cited": bool(r["brand_cited"]),
             "brand_organic_position": r["brand_organic_position"],
+            # A person's grade is the framing. The judge's label is kept alongside it.
             "framing": eff_framing,
             "model_framing": model_framing,
             "framing_rationale": str(r["framing_rationale"] or ""),
+            # Judge passes per label; more than one key means the passes disagreed
+            "framing_votes": jloads(r["framing_votes_json"], {}),
             "weave_call_id": str(r["weave_call_id"] or ""),
             "weave_trace_url": str(r["weave_trace_url"] or ""),
             "human_verified": bool(ann),
@@ -1444,6 +1501,10 @@ def _build_full_bridge_data(search: str | None = None) -> dict[str, Any]:
 
     result = {
         "data_mode": data_mode,
+        # The two periods all GSC totals and period-over-period figures cover
+        "comparison_window": get_comparison_window(),
+        # 'property' (as Search Console reports queries) or 'page_rows' (summed from by-page rows)
+        "query_metrics_source": get_query_metrics_source(),
         "queries": enriched_queries,
         "pages": pages,
         "prompt_related_pages": prompt_related_pages,
@@ -1466,6 +1527,8 @@ def get_keyword_bridge(
     target_queries = connected_queries if only_connected else full["queries"]
     return {
         "data_mode": full["data_mode"],
+        "comparison_window": full["comparison_window"],
+        "query_metrics_source": full["query_metrics_source"],
         "total_queries": len(full["queries"]),
         "connected_query_count": len(connected_queries),
         "total_pages": len(full["pages"]),
@@ -1484,6 +1547,10 @@ def compute_opportunities() -> list[dict[str, Any]]:
     bridge = _build_full_bridge_data()
     latest_map = _latest_runs_by_prompt()
     opportunities: list[dict[str, Any]] = []
+    period_days = int(bridge["comparison_window"]["days_per_period"] or 0)
+    period_note = (
+        f"Comparing the last {period_days} days with the {period_days} days before: " if period_days else ""
+    )
 
     # 1. Position-controlled CTR Drop / AIO Cannibalization
     for q in bridge["queries"]:
@@ -1542,7 +1609,7 @@ def compute_opportunities() -> list[dict[str, Any]]:
                 "priority": min(98, int(68 + abs(delta) * 0.35 + min(18, q["impressions"] / 200))),
                 "title": title,
                 "summary": (
-                    f"Impressions held ({prev_imps:,} -> {curr_imps:,}) and impression-weighted position stayed stable "
+                    f"{period_note}{'impressions' if period_note else 'Impressions'} held ({prev_imps:,} -> {curr_imps:,}) and impression-weighted position stayed stable "
                     f"({prev_pos} -> {curr_pos}), while CTR fell from {(q['prev_ctr'] or 0)*100:.1f}% to {(q['curr_ctr'] or 0)*100:.1f}%. "
                     f"{cite_status}."
                 ),

@@ -80,13 +80,31 @@ export function OpportunitiesSyncTab({
       const syncedCnt =
         (res.eval_summary?.weave_synced?.synced_surface || 0) +
         (res.eval_summary?.weave_synced?.synced_bridge || 0);
-      if (res.regression_blocked) {
+      const summary = res.eval_summary || {};
+      if (res.no_change) {
         setSyncMessage(
-          `Calibration evaluated v${res.new_version_id}, but automatic promotion was held by the composite regression gate.`
+          `No settings changed, so no new version was created. ${
+            summary.framing_learning_skipped_reason || summary.bridge_sweep_skipped_reason ||
+            "The grades gave no reason to move the judge examples or the bridge thresholds."
+          }`
+        );
+      } else if (res.regression_blocked) {
+        setSyncMessage(
+          `Calibration recorded v${res.new_version_id} but did not promote it: ${
+            summary.framing_outcome === "inconclusive"
+              ? "the new judge examples did not beat the active judge by more than its own run-to-run noise"
+              : "it scored worse on the held-out grades"
+          }.`
         );
       } else {
+        const parts = [
+          summary.framing_few_shots_adopted ? "judge examples" : "",
+          summary.bridge_thresholds_adopted ? "bridge thresholds" : "",
+        ].filter(Boolean);
         setSyncMessage(
-          `Promoted ${res.active_calibration?.label || `v${res.new_version_id}`}! Synced ${syncedCnt} Weave UI grade(s) and updated live thresholds & few-shot rubric.`
+          `Promoted ${res.active_calibration?.label || `v${res.new_version_id}`} (${
+            parts.join(" and ") || "settings"
+          } updated). Synced ${syncedCnt} Weave UI grade(s).`
         );
       }
       qc.invalidateQueries();
@@ -464,9 +482,16 @@ export function OpportunitiesSyncTab({
                         ({summary.rated_surface_count} graded
                         {summary.holdout_agreement_after !== null && summary.holdout_agreement_after !== undefined
                           ? ` · Holdout ${Math.round(summary.holdout_agreement_after * 100)}%`
-                          : " · scored on the same grades it learned from; a holdout starts at 6"}
+                          : " · judge examples are only learned once 6 answers are graded"}
                         )
                       </span>
+                      {summary.framing_noise !== null && summary.framing_noise !== undefined && (
+                        <div className="mt-1 text-[10px] text-slate-400 font-sans">
+                          Judge noise between two runs: {Math.round(summary.framing_noise * 100)} pts · needed{" "}
+                          {Math.round((summary.framing_min_gain || 0) * 100)} pts to count · result:{" "}
+                          <strong className="text-slate-200">{summary.framing_outcome}</strong>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="mt-1 text-slate-500">No surface grades yet</div>
@@ -609,12 +634,28 @@ export function OpportunitiesSyncTab({
                           <>
                             <span className="text-amber-300 font-mono">[run #{ann.prompt_run_id}]</span>{" "}
                             Framing &rarr; <strong>{ann.human_framing || "graded"}</strong>
+                            {ann.source === "mcp" && (
+                              <span
+                                className="ml-1.5 px-1 py-0.5 rounded border border-slate-600 text-[9px] uppercase text-slate-400"
+                                title="Suggested by an agent over MCP. It changes nothing until a person grades the same item."
+                              >
+                                agent suggestion
+                              </span>
+                            )}
                           </>
                         ) : (
                           <>
                             <span className="text-sky-300 font-mono">[bridge]</span>{" "}
                             &ldquo;{ann.source_text}&rdquo; &rarr; &ldquo;{ann.candidate_query}&rdquo; (
                             <strong>{ann.bridge_verdict}</strong>)
+                            {ann.source === "mcp" && (
+                              <span
+                                className="ml-1.5 px-1 py-0.5 rounded border border-slate-600 text-[9px] uppercase text-slate-400"
+                                title="Suggested by an agent over MCP. It changes nothing until a person grades the same item."
+                              >
+                                agent suggestion
+                              </span>
+                            )}
                           </>
                         )}
                       </div>

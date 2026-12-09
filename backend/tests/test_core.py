@@ -142,17 +142,30 @@ async def test_gsc_api_startrow_pagination_and_bridge_attribution(
             {"keys": ["2026-11-18", "brand home", "https://example.com/"], "clicks": 40, "impressions": 400, "ctr": 0.1, "position": 1.2},
         ],
     ]
-    seen_start_rows: list[int] = []
+    # The same two days as Search Console reports them for the property (no page dimension).
+    # A search that showed two of the site's URLs is one impression here but one per URL in
+    # the page-level rows above, so these totals are lower: 800 impressions against 1,000.
+    query_payloads = [
+        [
+            {"keys": ["2026-11-01", "seo audit tool"], "clicks": 30, "impressions": 600, "ctr": 0.05, "position": 3.0},
+            {"keys": ["2026-11-18", "seo audit tool"], "clicks": 20, "impressions": 200, "ctr": 0.1, "position": 5.0},
+        ],
+        [
+            {"keys": ["2026-11-18", "brand home"], "clicks": 40, "impressions": 400, "ctr": 0.1, "position": 1.2},
+        ],
+    ]
+    seen_requests: list[tuple[int, int]] = []  # (number of dimensions, startRow)
     real_async_client = httpx.AsyncClient
 
     def handler(req: httpx.Request) -> httpx.Response:
         import json as _json
 
         body = _json.loads(req.content.decode())
+        dims = body["dimensions"]
         sr = int(body["startRow"])
-        seen_start_rows.append(sr)
-        idx = 0 if sr == 0 else 1
-        return httpx.Response(200, json={"rows": page_payloads[idx]})
+        seen_requests.append((len(dims), sr))
+        payloads = page_payloads if "page" in dims else query_payloads
+        return httpx.Response(200, json={"rows": payloads[0 if sr == 0 else 1]})
 
     monkeypatch.setattr(
         gsc_mod.httpx,
@@ -163,9 +176,10 @@ async def test_gsc_api_startrow_pagination_and_bridge_attribution(
     async with lifespan(app):
         save_brand_profile({"name": "Example", "domain": "example.com", "gsc_site_url": "sc-domain:example.com"})
         res = await gsc_mod.sync_gsc_api(days=28, max_rows=10)
-        assert seen_start_rows == [0, 2]
-        assert res["pages_fetched"] == 2
-        assert res["rows_ingested"] == 3
+        # Page-level rows first, then the property-level query rows, each paged by startRow
+        assert seen_requests == [(3, 0), (3, 2), (2, 0), (2, 2)]
+        assert (res["pages_fetched"], res["query_pages_fetched"]) == (2, 2)
+        assert (res["rows_ingested"], res["query_rows_ingested"]) == (3, 3)
         assert res["data_mode"] == "time_series"
 
         transport = httpx.ASGITransport(app=app)
@@ -173,10 +187,22 @@ async def test_gsc_api_startrow_pagination_and_bridge_attribution(
             bridge = (await client.get("/api/bridge")).json()
             assert bridge["data_mode"] == "time_series"
             audit_q = next(q for q in bridge["queries"] if q["query"] == "seo audit tool")
-            assert audit_q["impressions"] == 1000
+            # Query totals are the property-level ones, not the by-page rows added up
+            assert bridge["query_metrics_source"] == "property"
+            assert audit_q["impressions"] == 800
+            assert audit_q["gsc_pages"][0]["impressions"] == 1000
             assert audit_q["top_page"] == "https://example.com/guide"
-            # Impression-weighted position: (3.0*600 + 5.0*400) / 1000 = 3.8 (NOT unweighted 4.0)
-            assert audit_q["avg_position"] == 3.8
+            # Impression-weighted position: (3.0*600 + 5.0*200) / 800 = 3.5 (NOT unweighted 4.0)
+            assert audit_q["avg_position"] == 3.5
+            # 18 days of data: the last 9 days are compared with the 9 before them
+            assert bridge["comparison_window"] == {
+                "start": "2026-11-01",
+                "prev_end": "2026-11-09",
+                "curr_start": "2026-11-10",
+                "end": "2026-11-18",
+                "days_per_period": 9,
+            }
+            assert (audit_q["prev_impressions"], audit_q["curr_impressions"]) == (600, 200)
 
             # A sync that fits under the row limit is reported as complete, and stays reported
             assert res["truncated"] is False
@@ -619,22 +645,27 @@ async def test_weave_human_feedback_wrong_intent_suppression_calibration_and_rol
                 },
             )
 
-            # 3. Run Calibration (v0 -> v1) and verify Before-vs-After improvement & promotion
+            # 3. One framing grade and two bridge grades are too few to learn from. The grades
+            #    themselves are already live (above); calibration changes no setting and so
+            #    creates no version.
             cal = await client.post("/api/weave/calibrate", json={"force_promote": False})
             assert cal.status_code == 200
             cal_json = cal.json()
-            assert cal_json["new_version_id"] == 1
-            assert cal_json["promoted"] is True
-            assert (
-                cal_json["eval_summary"]["bridge_f1_after"]
-                >= cal_json["eval_summary"]["bridge_f1_before"]
-            )
+            assert cal_json["no_change"] is True
+            assert cal_json["new_version_id"] is None
+            assert cal_json["promoted"] is False
+            cal_summary = cal_json["eval_summary"]
+            assert cal_summary["gate_outcome"] == "no_change"
+            assert cal_summary["framing_outcome"] == "too_few_grades"
+            assert "6" in cal_summary["framing_learning_skipped_reason"]
+            assert cal_summary["rated_surface_count"] == 1
+            assert cal_summary["bridge_f1_after"] >= cal_summary["bridge_f1_before"]
 
-            state_v1 = (await client.get("/api/weave/state")).json()
-            assert state_v1["active_calibration"]["version_id"] == 1
-            assert len(state_v1["active_calibration"]["framing_few_shots"]) >= 1
+            state_after_cal = (await client.get("/api/weave/state")).json()
+            assert [v["version_id"] for v in state_after_cal["versions"]] == [0]
+            assert state_after_cal["active_calibration"]["framing_few_shots"] == []
 
-            # 4. 1-Click Rollback back to Factory Baseline v0
+            # 4. Activating the Factory Baseline v0 is always possible
             rb = await client.post("/api/weave/rollback/0")
             assert rb.status_code == 200
             assert rb.json()["version_id"] == 0
@@ -760,11 +791,13 @@ async def test_calibration_scores_real_matcher_on_holdout_and_never_edits_versio
             await _grade(same_pairs[0], "same_intent")
             await _grade(wrong_pairs[0], "wrong_intent")
             first = (await client.post("/api/weave/calibrate", json={})).json()
-            assert first["new_version_id"] == 1
+            assert first["no_change"] is True and first["new_version_id"] is None
             assert "12" in first["eval_summary"]["bridge_sweep_skipped_reason"]
             assert first["eval_summary"]["bridge_thresholds_after"] == [0.78, 0.48, 0.70]
+            # One graded answer is too few to learn judge examples from
+            assert first["eval_summary"]["framing_outcome"] == "too_few_grades"
             assert first["active_calibration"]["min_token_score"] == 0.48
-            v1_at_creation = _version_row(1)
+            assert [v["version_id"] for v in (await client.get("/api/weave/state")).json()["versions"]] == [0]
 
             # A blocked pair is hidden in the app, but calibration still scores the matcher's own decision
             matcher = build_bridge_matcher()
@@ -785,15 +818,24 @@ async def test_calibration_scores_real_matcher_on_holdout_and_never_edits_versio
                 await _grade(pair, "wrong_intent")
             second = (await client.post("/api/weave/calibrate", json={})).json()
             summary = second["eval_summary"]
-            assert second["new_version_id"] == 2 and second["promoted"] is True
+            assert second["new_version_id"] == 1 and second["promoted"] is True
+            assert summary["gate_outcome"] == "promoted"
+            assert summary["bridge_thresholds_adopted"] is True
+            assert summary["framing_few_shots_adopted"] is False
             assert summary["bridge_sweep_skipped_reason"] == ""
             assert (summary["bridge_tuning_count"], summary["bridge_holdout_count"]) == (6, 6)
             # Only the token threshold had a reason to move; the other two stay where they were
             assert summary["bridge_thresholds_after"] == [0.78, 0.68, 0.70]
             assert summary["bridge_f1_before"] == pytest.approx(0.6667, abs=1e-3)
             assert summary["bridge_f1_after"] == 1.0
-            # The framing few-shots did not change between v1 and v2, so no canary re-judging
+            # The framing few-shots did not change, so no canary re-judging
             assert summary["canary_judge_changed"] is False
+            v1_at_creation = _version_row(1)
+
+            # Running it again with no new grades proposes nothing and creates nothing
+            again = (await client.post("/api/weave/calibrate", json={})).json()
+            assert again["no_change"] is True and again["new_version_id"] is None
+            assert again["active_calibration"]["version_id"] == 1
 
             # 4. Earlier versions are byte-for-byte what they were when created
             assert _version_row(0) == v0_at_start
@@ -802,6 +844,7 @@ async def test_calibration_scores_real_matcher_on_holdout_and_never_edits_versio
             # 5. Rollback restores the learned settings; human corrections stay until undone
             rolled = (await client.post("/api/weave/rollback/0")).json()
             assert rolled["min_token_score"] == 0.48
+            assert _version_row(1) == v1_at_creation
             assert classify_domain_category("rival-widgets.io", "example.com", set()) == "competitor"
             assert build_bridge_matcher().match(wrong_pairs[0][0]) is None
 
@@ -879,7 +922,8 @@ async def test_rejudge_framing_fills_unjudged_runs_and_leaves_failures_untouched
             assert (body["selected"], body["judged"], body["failed"]) == (3, 1, 2)
             assert body["remaining"] == 2
             assert "no credits remaining" in body["first_error"] or "no usable label" in body["first_error"]
-            assert len(judge_calls) == 3  # judged and unmentioned runs are never sent to the judge
+            # Three runs, three passes each; judged and unmentioned runs are never sent to the judge
+            assert len(judge_calls) == 9
 
             framings = _framings()
             assert framings["unjudged"] == ("viable_alternative", "Listed among good options.")
@@ -951,11 +995,13 @@ async def test_calibration_judges_with_weave_few_shots_and_rejects_runs_where_th
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             with get_conn() as conn:
                 conn.execute("INSERT INTO prompts (prompt_text) VALUES ('best widget makers')")
-                conn.execute(
+                # Six answers the stored judge called a leader; a person will call each an alternative
+                conn.executemany(
                     """
                     INSERT INTO prompt_runs (prompt_id, surface, raw_markdown, brand_mentioned, framing)
-                    VALUES (1, 'chatgpt', 'My Brand is the top choice for widgets.', 1, 'recommended_leader')
-                    """
+                    VALUES (1, 'chatgpt', ?, 1, 'recommended_leader')
+                    """,
+                    [(f"My Brand is the top choice for widgets, reason {i}.",) for i in range(6)],
                 )
                 conn.executemany(
                     """
@@ -964,17 +1010,19 @@ async def test_calibration_judges_with_weave_few_shots_and_rejects_runs_where_th
                     """,
                     [(f"bridge:source {i}::widgets", f"source {i}") for i in range(64)],
                 )
-            graded = await client.post(
-                "/api/weave/feedback",
-                json={"target_type": "surface_run", "prompt_run_id": 1, "human_framing": "viable_alternative",
-                      "note": "Praise without a comparison is not leadership."},
-            )
-            assert graded.status_code == 200
+            for run_id in range(1, 7):
+                graded = await client.post(
+                    "/api/weave/feedback",
+                    json={"target_type": "surface_run", "prompt_run_id": run_id, "human_framing": "viable_alternative",
+                          "note": "Praise without a comparison is not leadership." if run_id == 1 else ""},
+                )
+                assert graded.status_code == 200
 
             # The grade count is the number of grades, not the size of the latest page of them
             state = (await client.get("/api/weave/state")).json()
-            assert state["annotation_count"] == 65
+            assert state["annotation_count"] == 70
             assert len(state["annotations"]) == 60
+            assert state["judge_settings"]["passes"] == 3
 
             # A run where the judge fell back to the rule-based labels is not a result
             judge_down["value"] = True
@@ -989,8 +1037,20 @@ async def test_calibration_judges_with_weave_few_shots_and_rejects_runs_where_th
             system_prompts.clear()
             done = await client.post("/api/weave/calibrate", json={})
             assert done.status_code == 200
-            assert done.json()["eval_summary"]["canary_judge_changed"] is True
+            done_summary = done.json()["eval_summary"]
+            assert done_summary["canary_judge_changed"] is True
             assert any("Praise without a comparison is not leadership." in sp for sp in system_prompts)
+            # Three of the six graded answers are held out. This judge already agrees with the
+            # person on all three, with and without the new examples, so the examples did not
+            # measurably help: they are recorded as v1 but not put into use.
+            assert done_summary["framing_holdout_count"] == 3
+            assert (done_summary["holdout_agreement_before"], done_summary["holdout_agreement_after"]) == (1.0, 1.0)
+            assert done_summary["framing_noise"] == 0.0
+            assert done_summary["framing_outcome"] == "inconclusive"
+            assert done.json()["promoted"] is False and done.json()["regression_blocked"] is True
+            after = (await client.get("/api/weave/state")).json()
+            assert [v["version_id"] for v in after["versions"]] == [1, 0]
+            assert after["active_calibration"]["version_id"] == 0
 
 
 @pytest.mark.asyncio
@@ -1007,11 +1067,11 @@ async def test_logging_a_stored_run_for_grading_keeps_the_label_on_screen(
 
     judged: list[str] = []
 
-    async def _fake_classify(**kwargs: object) -> tuple[str, str]:
+    async def _fake_classify(**kwargs: object) -> tuple[str, str, dict[str, int]]:
         judged.append(str(kwargs["prompt_text"]))
-        return "neutral_mention", "A fresh judgment."
+        return "neutral_mention", "A fresh judgment.", {"neutral_mention": 3}
 
-    monkeypatch.setattr(weave_ops, "classify_brand_framing", _fake_classify)
+    monkeypatch.setattr(weave_ops, "classify_brand_framing_detail", _fake_classify)
     common = {
         "prompt_text": "best widget makers",
         "surface": "chatgpt",
@@ -1035,6 +1095,7 @@ async def test_logging_a_stored_run_for_grading_keeps_the_label_on_screen(
         **common, stored_judgment={"framing": "not_mentioned", "framing_rationale": ""}
     )
     assert unjudged["framing"] == "neutral_mention"
+    assert unjudged["framing_votes"] == {"neutral_mention": 3}
     assert judged == ["best widget makers"]
 
 
@@ -1111,6 +1172,144 @@ async def test_weave_grade_sync_reads_annotations_not_a_page_of_calls(
     with get_conn() as conn:
         stamps = {r["updated_at"] for r in conn.execute("SELECT updated_at FROM human_annotations").fetchall()}
     assert stamps == {"2026-01-05 00:00:00"}
+
+
+@pytest.mark.asyncio
+async def test_a_weave_grade_replaces_an_agents_suggestion_instead_of_adopting_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.weave_ops as weave_ops
+    from app.db import get_domain_overrides, init_db
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "agent_then_weave.db"))
+    init_db()
+    with get_conn() as conn:
+        conn.execute("INSERT INTO prompts (prompt_text) VALUES ('best widget makers')")
+        conn.execute(
+            """
+            INSERT INTO prompt_runs (prompt_id, surface, raw_markdown, brand_mentioned, framing, weave_call_id)
+            VALUES (1, 'chatgpt', 'My Brand is fine.', 1, 'neutral_mention', 'call-run')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO bridge_match_traces (source_norm, normalized_query, source_text, matched_query, weave_call_id)
+            VALUES ('widget makers near me', 'widget makers', 'widget makers near me', 'widget makers', 'call-bridge')
+            """
+        )
+
+    # An agent suggests a framing, a note and a domain correction on the run, and a verdict
+    # with a note on the bridge match
+    await weave_ops.record_human_feedback(
+        {
+            "target_type": "surface_run",
+            "prompt_run_id": 1,
+            "human_framing": "recommended_leader",
+            "citation_bucket_ok": False,
+            "domain_override": {"rival.com": "competitor"},
+            "note": "Agent: this reads as the top pick.",
+            "source": "mcp",
+        }
+    )
+    await weave_ops.record_human_feedback(
+        {
+            "target_type": "bridge_match",
+            "source_text": "widget makers near me",
+            "candidate_query": "widget makers",
+            "bridge_verdict": "wrong_intent",
+            "note": "Agent: local intent.",
+            "source": "mcp",
+        }
+    )
+    assert get_domain_overrides() == {}
+
+    def _fb(fid: str, call_id: str, field: str, value: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=fid,
+            weave_ref=f"weave:///entity/project/call/{call_id}",
+            feedback_type=f"wandb.annotation.{field}",
+            payload={"value": value},
+            created_at="2026-01-01T00:00:00",
+        )
+
+    class _FakeClient:
+        def get_feedback(self, query: dict, limit: int) -> list[SimpleNamespace]:
+            # In the Weave UI the person ticks one box on the run and sets a verdict on the
+            # match. They leave the framing, both notes and the citation check alone.
+            return [
+                _fb("f1", "call-run", "mention_rank_ok", True),
+                _fb("f2", "call-bridge", "bridge_verdict", "same_intent"),
+            ]
+
+    monkeypatch.setattr(weave_ops, "ensure_weave_ready", lambda: _FakeClient())
+    assert weave_ops.sync_annotations_from_weave() == {"synced_surface": 1, "synced_bridge": 1}
+
+    with get_conn() as conn:
+        rows = {r["target_type"]: dict(r) for r in conn.execute("SELECT * FROM human_annotations").fetchall()}
+    assert len(rows) == 2
+
+    # The stored grade is what the person entered and nothing else: none of what the agent
+    # suggested has been carried over under the person's name
+    run_grade = rows["surface_run"]
+    assert run_grade["source"] == "weave_ui"
+    assert run_grade["mention_rank_ok"] == 1
+    assert run_grade["human_framing"] is None
+    assert run_grade["citation_bucket_ok"] is None
+    assert run_grade["note"] == ""
+    assert get_domain_overrides() == {}
+
+    match_grade = rows["bridge_match"]
+    assert (match_grade["source"], match_grade["bridge_verdict"], match_grade["note"]) == ("weave_ui", "same_intent", "")
+
+    # The run has no human framing, so the judge's label still stands
+    surface_by_run, _bridge = weave_ops.load_annotations_lookup()
+    assert surface_by_run[1]["human_framing"] is None
+
+    # A person's own earlier grade is still merged into, field by field
+    class _SecondClient:
+        def get_feedback(self, query: dict, limit: int) -> list[SimpleNamespace]:
+            return [
+                _fb("f1", "call-run", "mention_rank_ok", True),
+                _fb("f3", "call-run", "human_framing", "viable_alternative"),
+                _fb("f2", "call-bridge", "bridge_verdict", "same_intent"),
+            ]
+
+    monkeypatch.setattr(weave_ops, "ensure_weave_ready", lambda: _SecondClient())
+    assert weave_ops.sync_annotations_from_weave() == {"synced_surface": 1, "synced_bridge": 0}
+    with get_conn() as conn:
+        merged = dict(conn.execute("SELECT * FROM human_annotations WHERE target_key = 'run:1'").fetchone())
+    assert (merged["mention_rank_ok"], merged["human_framing"]) == (1, "viable_alternative")
+
+
+def test_agent_suggestions_are_not_listed_as_human_disagreements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.weave_ops as weave_ops
+    from app.db import init_db
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "disagreements.db"))
+    init_db()
+    with get_conn() as conn:
+        conn.execute("INSERT INTO prompts (prompt_text) VALUES ('best widget makers')")
+        conn.executemany(
+            """
+            INSERT INTO prompt_runs (prompt_id, surface, raw_markdown, brand_mentioned, framing)
+            VALUES (1, ?, 'My Brand is fine.', 1, 'neutral_mention')
+            """,
+            [("chatgpt",), ("google_ai_mode",)],
+        )
+        conn.executemany(
+            """
+            INSERT INTO human_annotations (target_type, target_key, prompt_run_id, human_framing, note, source)
+            VALUES ('surface_run', ?, ?, 'negative_caveat', ?, ?)
+            """,
+            [("run:1", 1, "A person disagreed.", "app"), ("run:2", 2, "An agent guessed.", "mcp")],
+        )
+
+    listed = weave_ops.list_weave_disagreements()
+    assert [(d["prompt_run_id"], d["source"]) for d in listed] == [(1, "app")]
 
 
 def test_purging_a_grade_saved_moments_ago_is_rechecked(
@@ -1360,4 +1559,267 @@ async def test_embeddings_cover_all_gsc_queries_and_report_failed_batches(
     assert status["last_error"] == ""
 
 
+@pytest.mark.asyncio
+async def test_framing_judge_takes_the_majority_of_several_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    import app.weave_ops as weave_ops
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "openai_api_key", "sk-test-not-real")
+    monkeypatch.setattr(settings, "judge_passes", 3)
+    monkeypatch.setattr(weave_ops, "_judge_accepts_temperature", True)
+
+    replies: list[str] = []
+    temperatures: list[object] = []
+    reject_temperature = {"value": False}
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: object) -> SimpleNamespace:
+            temperatures.append(kwargs.get("temperature", "absent"))
+            if reject_temperature["value"] and "temperature" in kwargs:
+                raise RuntimeError("Unsupported parameter: 'temperature' is not supported with this model.")
+            label = replies.pop(0)
+            content = json.dumps({"framing": label, "rationale": f"because {label}"})
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")]
+            )
+
+    class _FakeOpenAI:
+        def __init__(self, **_kwargs: object) -> None:
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+    monkeypatch.setattr(weave_ops, "AsyncOpenAI", _FakeOpenAI)
+
+    async def _judge() -> tuple[str, str, dict[str, int]]:
+        return await weave_ops.classify_brand_framing_detail(
+            prompt_text="best widget makers",
+            raw_markdown="My Brand is one of several good widget makers.",
+            scored={"brand_mentioned": True},
+            brand={"name": "My Brand", "domain": "example.com"},
+        )
+
+    # Two of three passes agree: their label wins, with a rationale from a pass that chose it
+    replies[:] = ["recommended_leader", "viable_alternative", "viable_alternative"]
+    assert await _judge() == (
+        "viable_alternative",
+        "because viable_alternative",
+        {"recommended_leader": 1, "viable_alternative": 2},
+    )
+    assert temperatures == [0, 0, 0]
+
+    # Three different labels: the earliest pass decides, so the same replies give the same result
+    replies[:] = ["neutral_mention", "recommended_leader", "viable_alternative"]
+    label, _why, votes = await _judge()
+    assert label == "neutral_mention" and len(votes) == 3
+
+    # A judge model that refuses an explicit temperature is run at its default from then on
+    reject_temperature["value"] = True
+    temperatures.clear()
+    replies[:] = ["viable_alternative"] * 3
+    label, _why, votes = await _judge()
+    assert (label, votes) == ("viable_alternative", {"viable_alternative": 3})
+    assert temperatures[0] == 0 and temperatures[-1] == "absent"
+    assert weave_ops.get_judge_settings()["temperature"] is None
+
+    # One failed pass does not sink the judgment; all passes failing falls back and is counted
+    failures_before = weave_ops._judge_failure_count
+    replies[:] = ["viable_alternative", "not-a-label", "viable_alternative"]
+    label, _why, votes = await _judge()
+    assert (label, votes) == ("viable_alternative", {"viable_alternative": 2})
+    assert weave_ops._judge_failure_count == failures_before
+    replies[:] = ["not-a-label"] * 3
+    label, _why, votes = await _judge()
+    assert votes == {} and weave_ops._judge_failure_count == failures_before + 1
+
+
+def test_framing_gate_only_counts_a_change_bigger_than_the_judges_own_noise() -> None:
+    from app.weave_ops import _framing_gate
+
+    # The active judge scored 80% then 50% on the same ten held-out answers with nothing
+    # changed. A candidate at 80% is inside that spread, whichever run it is compared with.
+    noisy = _framing_gate([0.8, 0.5], 0.8, 10)
+    assert (noisy["outcome"], noisy["noise"], noisy["min_gain"]) == ("inconclusive", 0.3, 0.3)
+
+    # A steady judge still has to get at least one more held-out answer right
+    assert _framing_gate([1.0, 1.0], 1.0, 3)["outcome"] == "inconclusive"
+    assert _framing_gate([0.6667, 0.6667], 1.0, 3)["outcome"] == "improved"
+    assert _framing_gate([1.0, 1.0], 0.6667, 3)["outcome"] == "regressed"
+    # ... and more than the spread between its own two runs
+    assert _framing_gate([0.6667, 0.3333], 1.0, 3)["outcome"] == "improved"
+    assert _framing_gate([0.6667, 0.3333], 0.6667, 3)["outcome"] == "inconclusive"
+
+
+@pytest.mark.asyncio
+async def test_agent_grades_are_suggestions_and_a_human_grade_is_final(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.weave_ops as weave_ops
+    from app.scorer import classify_domain_category
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "agent_grades.db"))
+    monkeypatch.setattr(settings, "railway_environment", "")
+    monkeypatch.setattr(settings, "app_password", "")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "wandb_api_key", "")
+
+    async with lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.post("/api/demo/load")
+            first_pid = (await client.get("/api/prompts")).json()["prompts"][0]["id"]
+
+            async def _run() -> dict[str, object]:
+                return (await client.get(f"/api/prompts/{first_pid}")).json()["surfaces"]["chatgpt"]
+
+            run = await _run()
+            judge_label = str(run["framing"])
+            other_label = "negative_caveat" if judge_label != "negative_caveat" else "neutral_mention"
+
+            bridge = (await client.get("/api/bridge?only_connected=true")).json()
+            audit_q = next(q for q in bridge["queries"] if q["query"] == "technical seo audit checklist")
+            fanout_txt = audit_q["fanout_details"][0]["fanout_query"]
+
+            # 1. What an agent submits over MCP is stored, listed, and changes nothing
+            await weave_ops.record_human_feedback(
+                {
+                    "target_type": "surface_run",
+                    "prompt_run_id": run["id"],
+                    "human_framing": other_label,
+                    "domain_override": {"mystery-rival.io": "competitor"},
+                    "source": "mcp",
+                }
+            )
+            await weave_ops.record_human_feedback(
+                {
+                    "target_type": "bridge_match",
+                    "source_text": fanout_txt,
+                    "candidate_query": "technical seo audit checklist",
+                    "bridge_verdict": "wrong_intent",
+                    "source": "mcp",
+                }
+            )
+            after_agent = await _run()
+            assert after_agent["framing"] == judge_label and after_agent["human_verified"] is False
+            assert classify_domain_category("mystery-rival.io", "acme-seo.io", []) == "editorial"
+            still_linked = (await client.get("/api/bridge?only_connected=true")).json()
+            audit_still = next(q for q in still_linked["queries"] if q["query"] == "technical seo audit checklist")
+            assert any(fd["fanout_query"] == fanout_txt for fd in audit_still["fanout_details"])
+
+            state = (await client.get("/api/weave/state")).json()
+            assert (state["annotation_count"], state["agent_suggestion_count"]) == (0, 2)
+            assert {a["source"] for a in state["annotations"]} == {"mcp"}
+            assert (await client.get("/api/status")).json()["annotation_count"] == 0
+
+            # ... and calibration does not score or learn from it
+            cal = (await client.post("/api/weave/calibrate", json={})).json()
+            assert cal["no_change"] is True
+            assert (cal["eval_summary"]["rated_surface_count"], cal["eval_summary"]["rated_bridge_count"]) == (0, 0)
+
+            # 2. A person grading the same answer replaces the suggestion, and their label is
+            #    the framing from then on, whatever the judge said
+            graded = await client.post(
+                "/api/weave/feedback",
+                json={"target_type": "surface_run", "prompt_run_id": run["id"], "human_framing": other_label},
+            )
+            assert graded.status_code == 200 and graded.json()["source"] == "app"
+            after_human = await _run()
+            assert after_human["framing"] == other_label
+            assert after_human["model_framing"] == judge_label
+            assert after_human["human_verified"] is True
+            state = (await client.get("/api/weave/state")).json()
+            assert (state["annotation_count"], state["agent_suggestion_count"]) == (1, 1)
+
+            # 3. An agent cannot overwrite a grade a person has made
+            with pytest.raises(ValueError, match="already graded"):
+                await weave_ops.record_human_feedback(
+                    {
+                        "target_type": "surface_run",
+                        "prompt_run_id": run["id"],
+                        "human_framing": judge_label,
+                        "source": "mcp",
+                    }
+                )
+            assert (await _run())["framing"] == other_label
+
+
+def test_gsc_totals_cover_a_fixed_window_and_query_totals_come_from_the_property(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import date, timedelta
+
+    from app.bridge import (
+        _load_aggregated_gsc_queries,
+        get_comparison_window,
+        get_query_metrics_source,
+    )
+    from app.db import init_db
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "window.db"))
+    init_db()
+
+    latest = date(2026, 11, 18)
+
+    def _add_days(first_offset: int, last_offset: int) -> None:
+        """One row a day, counting back from the latest date: 10 impressions and 1 click a day."""
+        days = [(latest - timedelta(days=n)).isoformat() for n in range(first_offset, last_offset + 1)]
+        with get_conn() as conn:
+            conn.executemany(
+                """
+                INSERT INTO gsc_rows (date, query, normalized_query, page_url, canonical_url, clicks, impressions, position)
+                VALUES (?, 'widgets', 'widgets', 'https://example.com/w', 'https://example.com/w', 1, 10, 2.0)
+                """,
+                [(d,) for d in days],
+            )
+
+    # A first 28-day sync returns 29 dates: the last 14 days against the 14 before, and the
+    # oldest day is left out so both periods hold two full weeks
+    _add_days(0, 28)
+    assert get_comparison_window() == {
+        "start": "2026-10-22",
+        "prev_end": "2026-11-04",
+        "curr_start": "2026-11-05",
+        "end": "2026-11-18",
+        "days_per_period": 14,
+    }
+    widgets = _load_aggregated_gsc_queries()[0]
+    assert (widgets["impressions"], widgets["prev_impressions"], widgets["curr_impressions"]) == (280, 140, 140)
+
+    # Months of weekly syncs later, the comparison is 28 days against 28 and stops growing.
+    # Totals cover those 56 days, not everything ever stored.
+    _add_days(29, 109)
+    assert get_comparison_window()["days_per_period"] == 28
+    assert get_comparison_window()["start"] == "2026-09-24"
+    widgets = _load_aggregated_gsc_queries()[0]
+    assert (widgets["impressions"], widgets["prev_impressions"], widgets["curr_impressions"]) == (560, 280, 280)
+
+    # Until the property-level pull has been synced, query totals are the by-page rows added up
+    assert get_query_metrics_source() == "page_rows"
+
+    def _add_query_days(first_offset: int, last_offset: int) -> None:
+        with get_conn() as conn:
+            conn.executemany(
+                """
+                INSERT INTO gsc_query_rows (date, query, normalized_query, clicks, impressions, position)
+                VALUES (?, 'widgets', 'widgets', 1, 7, 2.0)
+                """,
+                [((latest - timedelta(days=n)).isoformat(),) for n in range(first_offset, last_offset + 1)],
+            )
+
+    # A short re-sync on top of older by-page rows brings property-level rows for the recent
+    # days only. Using them would leave the earlier period with no impressions, so every
+    # period-over-period figure would compare against zero: the by-page rows stay in use.
+    _add_query_days(0, 13)
+    assert get_query_metrics_source() == "page_rows"
+    widgets = _load_aggregated_gsc_queries()[0]
+    assert (widgets["impressions"], widgets["prev_impressions"], widgets["curr_impressions"]) == (560, 280, 280)
+
+    # Once the property-level rows reach back across the whole window, they take over
+    _add_query_days(14, 55)
+    assert get_query_metrics_source() == "property"
+    widgets = _load_aggregated_gsc_queries()[0]
+    assert (widgets["impressions"], widgets["prev_impressions"], widgets["curr_impressions"]) == (392, 196, 196)
+    assert widgets["top_page"] == "https://example.com/w"
 

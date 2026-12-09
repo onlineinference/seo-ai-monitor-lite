@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS prompt_runs (
     serp_features_json TEXT NOT NULL DEFAULT '[]',
     framing TEXT NOT NULL DEFAULT 'not_mentioned',
     framing_rationale TEXT NOT NULL DEFAULT '',
+    framing_votes_json TEXT NOT NULL DEFAULT '{}', -- judge label -> number of passes that chose it
     weave_call_id TEXT NOT NULL DEFAULT '',
     weave_trace_url TEXT NOT NULL DEFAULT '',
     latency_ms INTEGER NOT NULL DEFAULT 0,
@@ -81,6 +82,23 @@ CREATE TABLE IF NOT EXISTS gsc_rows (
 
 CREATE INDEX IF NOT EXISTS idx_gsc_norm_query ON gsc_rows(normalized_query);
 CREATE INDEX IF NOT EXISTS idx_gsc_canon_url ON gsc_rows(canonical_url);
+
+-- Query totals as Search Console reports them for the property (date x query, no page).
+-- gsc_rows is aggregated by page: a search that shows two of the site's URLs is one
+-- impression for the property but one for each URL there, so summing gsc_rows per query
+-- overstates impressions and understates CTR. Query-level numbers come from this table.
+CREATE TABLE IF NOT EXISTS gsc_query_rows (
+    date TEXT NOT NULL,
+    query TEXT NOT NULL,
+    normalized_query TEXT NOT NULL,
+    clicks INTEGER NOT NULL DEFAULT 0,
+    impressions INTEGER NOT NULL DEFAULT 0,
+    ctr REAL NOT NULL DEFAULT 0.0,
+    position REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (date, query)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gsc_query_rows_norm ON gsc_query_rows(normalized_query);
 
 CREATE TABLE IF NOT EXISTS keyword_signals (
     normalized_query TEXT PRIMARY KEY,
@@ -135,7 +153,7 @@ CREATE TABLE IF NOT EXISTS human_annotations (
     bridge_verdict TEXT, -- 'same_intent' | 'related_but_broad' | 'wrong_intent'
     domain_override_json TEXT NOT NULL DEFAULT '{}',
     note TEXT NOT NULL DEFAULT '',
-    source TEXT NOT NULL DEFAULT 'app', -- 'app' | 'weave_ui'
+    source TEXT NOT NULL DEFAULT 'app', -- 'app' | 'weave_ui' (a person) | 'mcp' (an agent's suggestion)
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -198,6 +216,7 @@ def init_db() -> None:
         _ensure_column(conn, "prompt_runs", "rank_display", "TEXT")
         _ensure_column(conn, "prompt_runs", "framing", "TEXT NOT NULL DEFAULT 'not_mentioned'")
         _ensure_column(conn, "prompt_runs", "framing_rationale", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "prompt_runs", "framing_votes_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "prompt_runs", "weave_call_id", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "prompt_runs", "weave_trace_url", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "keyword_signals", "aio_brand_mentioned", "INTEGER")
@@ -335,12 +354,14 @@ def get_domain_overrides() -> dict[str, str]:
     A correction is a statement by the grader about one domain, not a learned setting, so it
     applies as soon as the grade is saved, stops applying when the grade is undone, and is the
     same under every calibration version. The most recent grade wins for a given domain.
+    Only grades made by a person count: an agent's suggestion (source 'mcp') changes nothing
+    until a person confirms it.
     """
     with get_conn() as conn:
         rows = conn.execute(
             """
             SELECT domain_override_json FROM human_annotations
-            WHERE domain_override_json NOT IN ('', '{}')
+            WHERE domain_override_json NOT IN ('', '{}') AND source != 'mcp'
             ORDER BY updated_at ASC, id ASC
             """
         ).fetchall()

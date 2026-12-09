@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     serpapi_key: str = ""
     openai_model: str = "gpt-5.4-mini"
 
+    # Framing judge. Kept separate from OPENAI_MODEL so changing the model that answers
+    # prompts does not silently change the model that grades the answers.
+    judge_model: str = "gpt-5.4-mini"
+    # Each answer is judged this many times and the majority label is kept
+    judge_passes: int = 3
+
     # Cloud passcode (required automatically when running in Railway/Fly/Render/Cloud Run)
     app_password: str = ""
     allow_unauthenticated_cloud: bool = False

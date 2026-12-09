@@ -41,6 +41,7 @@ def load_demo_project() -> dict[str, Any]:
         conn.execute("DELETE FROM prompt_runs")
         conn.execute("DELETE FROM prompts")
         conn.execute("DELETE FROM gsc_rows")
+        conn.execute("DELETE FROM gsc_query_rows")
         conn.execute("DELETE FROM keyword_signals")
 
     brand = save_brand_profile(

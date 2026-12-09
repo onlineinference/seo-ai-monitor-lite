@@ -300,33 +300,106 @@ def _heuristic_brand_framing(
 _judge_failure_count = 0
 _judge_last_error = ""
 
+# The judge is asked for temperature 0. If the judge model rejects an explicit temperature,
+# this is switched off once and later calls leave the parameter out.
+_judge_accepts_temperature = True
 
-async def classify_brand_framing(
+
+def get_judge_settings() -> dict[str, Any]:
+    """How the framing judge is run, for display next to any number it produces."""
+    settings = get_settings()
+    return {
+        "model": settings.judge_model or "gpt-5.4-mini",
+        "passes": max(1, int(settings.judge_passes or 1)),
+        "temperature": 0 if _judge_accepts_temperature else None,
+    }
+
+
+def _majority_framing(labels: list[str]) -> tuple[str, dict[str, int]]:
+    """The label most passes chose, plus the vote count per label.
+
+    A tie goes to the label that appeared first in pass order, so the same set of replies
+    always gives the same result.
+    """
+    votes: dict[str, int] = {}
+    for label in labels:
+        votes[label] = votes.get(label, 0) + 1
+    top = max(votes.values())
+    winner = next(label for label in labels if votes[label] == top)
+    return winner, votes
+
+
+async def judge_brand_framing(
     *,
     prompt_text: str,
     raw_markdown: str,
     scored: dict[str, Any],
     brand: dict[str, Any],
     few_shots: list[dict[str, Any]] | None = None,
-) -> tuple[str, str]:
-    """LLM-as-a-Judge framing classifier calibrated dynamically with human disagreement few-shots.
+) -> tuple[str, str, dict[str, int]]:
+    """Judges one answer several times and returns (majority label, rationale, votes).
 
-    Falls back to the deterministic heuristic when there is no API key or the judge call
-    fails, so a scan never stops on a judge error. The failure is logged.
+    The judge does not always give the same label twice, so a single pass is a sample, not a
+    measurement. Raises only when every pass failed; a partial failure is logged and the
+    passes that answered decide.
+    """
+    passes = get_judge_settings()["passes"]
+    results = await asyncio.gather(
+        *(
+            _llm_brand_framing(
+                prompt_text=prompt_text,
+                raw_markdown=raw_markdown,
+                scored=scored,
+                brand=brand,
+                few_shots=few_shots,
+            )
+            for _ in range(passes)
+        ),
+        return_exceptions=True,
+    )
+    answered = [r for r in results if not isinstance(r, BaseException)]
+    failed = [r for r in results if isinstance(r, BaseException)]
+    if not answered:
+        raise failed[-1]
+    if failed:
+        logger.warning(
+            "Framing judge: %d of %d passes failed (%s); the label comes from the rest",
+            len(failed),
+            passes,
+            redact_secrets(failed[-1]),
+        )
+    label, votes = _majority_framing([lb for lb, _ in answered])
+    rationale = next(why for lb, why in answered if lb == label)
+    return label, rationale, votes
+
+
+async def classify_brand_framing_detail(
+    *,
+    prompt_text: str,
+    raw_markdown: str,
+    scored: dict[str, Any],
+    brand: dict[str, Any],
+    few_shots: list[dict[str, Any]] | None = None,
+) -> tuple[str, str, dict[str, int]]:
+    """LLM-as-a-Judge framing classifier, returning (label, rationale, votes per label).
+
+    Falls back to the deterministic heuristic when there is no API key or every judge pass
+    fails, so a scan never stops on a judge error. The failure is logged and counted. Votes
+    are empty whenever the judge did not answer.
     """
     global _judge_failure_count, _judge_last_error
     if not scored.get("brand_mentioned") or not raw_markdown.strip():
-        return "not_mentioned", "Brand was not mentioned in the surface response."
+        return "not_mentioned", "Brand was not mentioned in the surface response.", {}
 
     # Inside a Weave evaluation the few-shots arrive as Weave's traced list type, which
     # cannot be sliced. Everything downstream works on plain lists and dicts.
     few_shots = [dict(fs) for fs in (few_shots or [])]
 
     if not get_settings().openai_api_key.strip():
-        return _heuristic_brand_framing(raw_markdown, scored, few_shots)
+        return (*_heuristic_brand_framing(raw_markdown, scored, few_shots), {})
 
     try:
-        return await _llm_brand_framing(
+        return await judge_brand_framing(
             prompt_text=prompt_text,
             raw_markdown=raw_markdown,
             scored=scored,
@@ -337,7 +410,26 @@ async def classify_brand_framing(
         _judge_failure_count += 1
         _judge_last_error = redact_secrets(exc)
         logger.warning("LLM framing judge failed, heuristic used instead: %s", _judge_last_error)
-        return _heuristic_brand_framing(raw_markdown, scored, few_shots)
+        return (*_heuristic_brand_framing(raw_markdown, scored, few_shots), {})
+
+
+async def classify_brand_framing(
+    *,
+    prompt_text: str,
+    raw_markdown: str,
+    scored: dict[str, Any],
+    brand: dict[str, Any],
+    few_shots: list[dict[str, Any]] | None = None,
+) -> tuple[str, str]:
+    """classify_brand_framing_detail without the vote counts."""
+    label, rationale, _votes = await classify_brand_framing_detail(
+        prompt_text=prompt_text,
+        raw_markdown=raw_markdown,
+        scored=scored,
+        brand=brand,
+        few_shots=few_shots,
+    )
+    return label, rationale
 
 
 async def _llm_brand_framing(
@@ -349,6 +441,7 @@ async def _llm_brand_framing(
     few_shots: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """One judge call. Raises if the call fails or the reply is not a usable framing label."""
+    global _judge_accepts_temperature
     settings = get_settings()
     few_shot_block = ""
     if few_shots:
@@ -386,15 +479,30 @@ async def _llm_brand_framing(
     )
 
     client = AsyncOpenAI(api_key=settings.openai_api_key)
-    resp = await client.chat.completions.create(
-        model="gpt-5.4-mini",
-        response_format={"type": "json_object"},
-        messages=[
+    request: dict[str, Any] = {
+        "model": settings.judge_model or "gpt-5.4-mini",
+        "response_format": {"type": "json_object"},
+        "messages": [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_msg},
         ],
-        max_completion_tokens=160,
-    )
+        "max_completion_tokens": 160,
+    }
+    if _judge_accepts_temperature:
+        request["temperature"] = 0
+    try:
+        resp = await client.chat.completions.create(**request)
+    except Exception as exc:
+        if "temperature" not in request or "temperature" not in str(exc).lower():
+            raise
+        # This judge model does not take an explicit temperature. Run it at its default from
+        # now on; the majority vote over several passes still applies.
+        _judge_accepts_temperature = False
+        logger.warning(
+            "Judge model %s rejected temperature=0; using its default temperature", request["model"]
+        )
+        request.pop("temperature")
+        resp = await client.chat.completions.create(**request)
     content = resp.choices[0].message.content or ""
     parsed = json.loads(content) if content.strip() else {}
     label = str(parsed.get("framing") or "").strip()
@@ -445,8 +553,9 @@ async def judge_surface_answer(
     if scored.get("brand_mentioned") and stored_label in VALID_FRAMINGS and stored_label != "not_mentioned":
         framing = stored_label
         rationale = str((stored_judgment or {}).get("framing_rationale") or "")
+        votes = dict((stored_judgment or {}).get("framing_votes") or {})
     else:
-        framing, rationale = await classify_brand_framing(
+        framing, rationale, votes = await classify_brand_framing_detail(
             prompt_text=prompt_text,
             raw_markdown=raw_markdown,
             scored=scored,
@@ -455,6 +564,8 @@ async def judge_surface_answer(
         )
     scored["framing"] = framing
     scored["framing_rationale"] = rationale
+    # How many judge passes chose each label; empty when the judge did not answer
+    scored["framing_votes"] = votes
     scored["calibration_version"] = calibration_version
     return scored
 
@@ -760,11 +871,30 @@ def _refresh_stored_citation_categories(domain_overrides: dict[str, str]) -> Non
             )
 
 
+# A grade made by a person is treated as correct: it replaces the judge's label wherever the
+# app shows or counts framing, hides or confirms bridge links, and is what the judge and the
+# matcher are scored against. A grade submitted by an agent over MCP is only a suggestion.
+AGENT_SOURCE = "mcp"
+_HUMAN_GRADES_SQL = f"source != '{AGENT_SOURCE}'"
+
+
+def _refuse_agent_overwrite(source: str, existing: Any) -> None:
+    if source == AGENT_SOURCE and existing is not None and str(existing["source"] or "app") != AGENT_SOURCE:
+        raise ValueError(
+            "A person has already graded this item. An agent's suggestion cannot replace a human grade."
+        )
+
+
 async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
-    """Saves human rating to SQLite + pushes structured AnnotationSpec feedback to W&B Weave."""
+    """Saves a grade to SQLite and, for a person's grade, pushes it to W&B Weave as annotations."""
     target_type = str(payload.get("target_type") or "surface_run")
     note = str(payload.get("note") or "").strip()[:280]
     cal = get_active_calibration()
+    # 'app' is a person grading in the UI. 'mcp' is an agent's suggestion: it is stored and
+    # listed, but it corrects nothing, is not sent to Weave and is never used for calibration.
+    source = str(payload.get("source") or "app")
+    if source not in ("app", AGENT_SOURCE):
+        raise ValueError(f"Unsupported grade source: {source}")
 
     if target_type == "surface_run":
         run_id = int(payload.get("prompt_run_id") or 0)
@@ -788,13 +918,14 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
 
         if not rrow:
             raise ValueError(f"Prompt run {run_id} not found")
+        _refuse_agent_overwrite(source, existing)
 
         weave_call_id = str(rrow["weave_call_id"] or "")
         weave_trace_url = str(rrow["weave_trace_url"] or "")
 
         # If this historical run wasn't traced in Weave yet, trace it on-demand so feedback binds to a
         # real Call. The stored judgment is logged as is: the grade is about the label on screen.
-        if not weave_call_id and ensure_weave_ready() is not None:
+        if not weave_call_id and source != AGENT_SOURCE and ensure_weave_ready() is not None:
             brand = get_brand_profile()
             judged = await execute_surface_judgment(
                 prompt_text=str(rrow["prompt_text"]),
@@ -807,6 +938,7 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                 stored_judgment={
                     "framing": str(rrow["framing"] or ""),
                     "framing_rationale": str(rrow["framing_rationale"] or ""),
+                    "framing_votes": jloads(rrow["framing_votes_json"], {}),
                 },
             )
             weave_call_id = judged["weave_call_id"]
@@ -842,18 +974,20 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                     clean_dom_ov[dk] = str(d_cat)
 
         prior_fids = jloads(existing["weave_feedback_ids_json"], []) if existing else []
-        new_fids = await asyncio.to_thread(
-            _push_feedback_to_weave_call,
-            weave_call_id,
-            prior_fids,
-            [
-                ("mention_rank_ok", bool(m_ok) if m_ok is not None else None),
-                ("citation_bucket_ok", bool(c_ok) if c_ok is not None else None),
-                ("human_framing", h_framing),
-                ("scorer_note", note),
-            ],
-            _grade_is_fresh(existing),
-        )
+        new_fids = prior_fids
+        if source != AGENT_SOURCE:
+            new_fids = await asyncio.to_thread(
+                _push_feedback_to_weave_call,
+                weave_call_id,
+                prior_fids,
+                [
+                    ("mention_rank_ok", bool(m_ok) if m_ok is not None else None),
+                    ("citation_bucket_ok", bool(c_ok) if c_ok is not None else None),
+                    ("human_framing", h_framing),
+                    ("scorer_note", note),
+                ],
+                _grade_is_fresh(existing),
+            )
 
         with get_conn() as conn:
             conn.execute(
@@ -863,7 +997,7 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                     weave_feedback_ids_json, mention_rank_ok, citation_bucket_ok,
                     human_framing, domain_override_json, note, source, updated_at
                 )
-                VALUES ('surface_run', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'app', datetime('now'))
+                VALUES ('surface_run', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
                 ON CONFLICT(target_key) DO UPDATE SET
                     weave_call_id = CASE WHEN excluded.weave_call_id != '' THEN excluded.weave_call_id ELSE human_annotations.weave_call_id END,
                     weave_feedback_ids_json = excluded.weave_feedback_ids_json,
@@ -872,7 +1006,7 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                     human_framing = excluded.human_framing,
                     domain_override_json = excluded.domain_override_json,
                     note = excluded.note,
-                    source = 'app',
+                    source = excluded.source,
                     updated_at = datetime('now')
                 """,
                 (
@@ -886,6 +1020,7 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                     h_framing,
                     json.dumps(clean_dom_ov),
                     note,
+                    source,
                 ),
             )
 
@@ -914,36 +1049,39 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                 "SELECT * FROM human_annotations WHERE target_key = ?",
                 (tkey,),
             ).fetchone()
+        _refuse_agent_overwrite(source, existing)
 
         from app.bridge import _token_similarity, compute_pair_embedding_cosine
 
-        tok_sim = _token_similarity(source_text, candidate_query)
-        emb_cos = compute_pair_embedding_cosine(source_text, candidate_query)
-        weave_call_id, weave_trace_url = await asyncio.to_thread(
-            ensure_bridge_trace_logged,
-            source_text=source_text,
-            source_kind=str(payload.get("source_kind") or "fanout"),
-            candidate_gsc_query=candidate_query,
-            top_page=str(payload.get("top_page") or ""),
-            match_method=str(payload.get("match_method") or "token"),
-            similarity=float(payload.get("similarity") or tok_sim),
-            token_similarity=tok_sim,
-            embedding_cosine=emb_cos,
-            cal=cal,
-            force_trace=True,
-        )
-
         prior_fids = jloads(existing["weave_feedback_ids_json"], []) if existing else []
-        new_fids = await asyncio.to_thread(
-            _push_feedback_to_weave_call,
-            weave_call_id,
-            prior_fids,
-            [
-                ("bridge_verdict", verdict),
-                ("bridge_note", note),
-            ],
-            _grade_is_fresh(existing),
-        )
+        new_fids = prior_fids
+        weave_call_id, weave_trace_url = "", ""
+        if source != AGENT_SOURCE:
+            tok_sim = _token_similarity(source_text, candidate_query)
+            emb_cos = compute_pair_embedding_cosine(source_text, candidate_query)
+            weave_call_id, weave_trace_url = await asyncio.to_thread(
+                ensure_bridge_trace_logged,
+                source_text=source_text,
+                source_kind=str(payload.get("source_kind") or "fanout"),
+                candidate_gsc_query=candidate_query,
+                top_page=str(payload.get("top_page") or ""),
+                match_method=str(payload.get("match_method") or "token"),
+                similarity=float(payload.get("similarity") or tok_sim),
+                token_similarity=tok_sim,
+                embedding_cosine=emb_cos,
+                cal=cal,
+                force_trace=True,
+            )
+            new_fids = await asyncio.to_thread(
+                _push_feedback_to_weave_call,
+                weave_call_id,
+                prior_fids,
+                [
+                    ("bridge_verdict", verdict),
+                    ("bridge_note", note),
+                ],
+                _grade_is_fresh(existing),
+            )
 
         with get_conn() as conn:
             conn.execute(
@@ -953,13 +1091,13 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                     weave_call_id, weave_feedback_ids_json, bridge_verdict,
                     note, source, updated_at
                 )
-                VALUES ('bridge_match', ?, ?, ?, ?, ?, ?, ?, 'app', datetime('now'))
+                VALUES ('bridge_match', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
                 ON CONFLICT(target_key) DO UPDATE SET
                     weave_call_id = CASE WHEN excluded.weave_call_id != '' THEN excluded.weave_call_id ELSE human_annotations.weave_call_id END,
                     weave_feedback_ids_json = excluded.weave_feedback_ids_json,
                     bridge_verdict = excluded.bridge_verdict,
                     note = excluded.note,
-                    source = 'app',
+                    source = excluded.source,
                     updated_at = datetime('now')
                 """,
                 (
@@ -970,6 +1108,7 @@ async def record_human_feedback(payload: dict[str, Any]) -> dict[str, Any]:
                     json.dumps(new_fids),
                     verdict,
                     note,
+                    source,
                 ),
             )
         out_bridge = get_annotation_by_key(tkey) or {}
@@ -1061,7 +1200,8 @@ def load_annotations_lookup() -> tuple[dict[int, dict[str, Any]], dict[str, dict
     surface_by_run: dict[int, dict[str, Any]] = {}
     bridge_by_key: dict[str, dict[str, Any]] = {}
     with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM human_annotations").fetchall()
+        # Agent suggestions are left out: only a person's grade overrides the judge or a match
+        rows = conn.execute(f"SELECT * FROM human_annotations WHERE {_HUMAN_GRADES_SQL}").fetchall()
     for r in rows:
         item = _serialize_annotation(r)
         if item["target_type"] == "surface_run" and item["prompt_run_id"]:
@@ -1113,6 +1253,20 @@ def _fetch_weave_annotations(client: Any) -> dict[str, list[dict[str, Any]]]:
             }
         )
     return by_call
+
+
+def _drop_agent_suggestion(conn: Any, existing: Any) -> Any:
+    """Removes an agent's suggestion that a person's Weave grade is about to replace.
+
+    The upserts below merge a Weave grade into the stored row field by field, which is right
+    when the stored row is the same person's earlier grade. Merging into an agent's suggestion
+    would keep whatever the person did not fill in (the agent's framing, note or domain
+    correction) and relabel it as theirs. Returns the row to merge into, or None.
+    """
+    if existing is not None and str(existing["source"] or "") == AGENT_SOURCE:
+        conn.execute("DELETE FROM human_annotations WHERE id = ?", (int(existing["id"]),))
+        return None
+    return existing
 
 
 def sync_annotations_from_weave() -> dict[str, int]:
@@ -1182,9 +1336,12 @@ def sync_annotations_from_weave() -> dict[str, int]:
             if new_m is None and new_c is None and new_f is None and not note:
                 continue
             with get_conn() as conn:
-                existing = conn.execute(
-                    "SELECT * FROM human_annotations WHERE target_key = ?", (f"run:{run_id}",)
-                ).fetchone()
+                existing = _drop_agent_suggestion(
+                    conn,
+                    conn.execute(
+                        "SELECT * FROM human_annotations WHERE target_key = ?", (f"run:{run_id}",)
+                    ).fetchone(),
+                )
                 if (
                     existing
                     and (new_m is None or new_m == existing["mention_rank_ok"])
@@ -1212,6 +1369,7 @@ def sync_annotations_from_weave() -> dict[str, int]:
                         citation_bucket_ok = COALESCE(excluded.citation_bucket_ok, human_annotations.citation_bucket_ok),
                         human_framing = COALESCE(excluded.human_framing, human_annotations.human_framing),
                         note = CASE WHEN excluded.note != '' THEN excluded.note ELSE human_annotations.note END,
+                        source = 'weave_ui',
                         updated_at = datetime('now')
                     """,
                     (
@@ -1235,9 +1393,12 @@ def sync_annotations_from_weave() -> dict[str, int]:
             note = str(parsed_vals.get("bridge_note") or "")
             tkey = make_bridge_target_key(src_txt, mq)
             with get_conn() as conn:
-                existing = conn.execute(
-                    "SELECT * FROM human_annotations WHERE target_key = ?", (tkey,)
-                ).fetchone()
+                existing = _drop_agent_suggestion(
+                    conn,
+                    conn.execute(
+                        "SELECT * FROM human_annotations WHERE target_key = ?", (tkey,)
+                    ).fetchone(),
+                )
                 if (
                     existing
                     and verdict == existing["bridge_verdict"]
@@ -1260,6 +1421,7 @@ def sync_annotations_from_weave() -> dict[str, int]:
                         weave_feedback_ids_json = excluded.weave_feedback_ids_json,
                         bridge_verdict = excluded.bridge_verdict,
                         note = CASE WHEN excluded.note != '' THEN excluded.note ELSE human_annotations.note END,
+                        source = 'weave_ui',
                         updated_at = datetime('now')
                     """,
                     (tkey, src_txt, mq, cid, json.dumps(fids), verdict, note),
@@ -1515,12 +1677,52 @@ def _sweep_bridge_thresholds(
     return max(sorted({current, *BRIDGE_THRESHOLD_GRID}), key=_rank)
 
 
+# Framing few-shots are only learned once there are enough graded answers to learn from one
+# half and score on the other. Below this, the only possible score is on the examples the
+# judge was just shown, which always looks like an improvement.
+MIN_FRAMING_LABELS_FOR_FEWSHOTS = 6
+
+
+def _framing_gate(
+    before_runs: list[float],
+    after: float,
+    scored_count: int,
+) -> dict[str, Any]:
+    """Decides whether new few-shots made the judge agree with people more, less, or neither.
+
+    The active judge is scored twice. The gap between those two scores is how much the number
+    moves when nothing has changed, so a candidate has to beat the active judge by more than
+    that gap, and by at least one answer, before the change counts. The same margin applies
+    downwards before a change is called a regression.
+    """
+    before = sum(before_runs) / len(before_runs)
+    noise = max(before_runs) - min(before_runs)
+    min_gain = max(noise, 1.0 / scored_count if scored_count else 1.0)
+    gain = after - before
+    # Scores arrive rounded to four decimals, so "one answer better" (say 0.6667 -> 1.0 of
+    # three) can fall a hair short of 1/3. The slack is far smaller than one answer.
+    slack = 2e-4
+    if gain >= min_gain - slack:
+        outcome = "improved"
+    elif gain <= -(min_gain - slack):
+        outcome = "regressed"
+    else:
+        outcome = "inconclusive"
+    return {
+        "outcome": outcome,
+        "before": round(before, 4),
+        "after": round(after, 4),
+        "noise": round(noise, 4),
+        "min_gain": round(min_gain, 4),
+    }
+
+
 async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any]:
     """
-    1. Syncs Weave UI ratings,
-    2. Builds Golden + Holdout split + 12-prompt Canary comparison set,
-    3. Evaluates Active (vK) vs Candidate (vK+1) in Weave Evaluations on identical Dataset refs,
-    4. Auto-blocks regressions or promotes vK+1 into calibration_versions.
+    1. Syncs grades made in the Weave UI,
+    2. Scores the active judge and matcher against the human grades (people are the reference),
+    3. Proposes new few-shots and thresholds, scored on grades they were not learned from,
+    4. Adopts each part only if it measurably helps; creates no version when nothing changed.
     """
     sync_stats = sync_annotations_from_weave()
     active_cal = get_active_calibration()
@@ -1530,17 +1732,21 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
 
     with get_conn() as conn:
         surf_ann_rows = conn.execute(
-            """
+            f"""
             SELECT ha.*, pr.surface, pr.raw_markdown, pr.citations_json, pr.framing AS current_framing, p.prompt_text AS full_prompt
             FROM human_annotations ha
             JOIN prompt_runs pr ON pr.id = ha.prompt_run_id
             JOIN prompts p ON p.id = pr.prompt_id
-            WHERE ha.target_type = 'surface_run'
+            WHERE ha.target_type = 'surface_run' AND ha.{_HUMAN_GRADES_SQL}
             ORDER BY ha.id ASC
             """
         ).fetchall()
         bridge_ann_rows = conn.execute(
-            "SELECT * FROM human_annotations WHERE target_type = 'bridge_match' ORDER BY id ASC"
+            f"""
+            SELECT * FROM human_annotations
+            WHERE target_type = 'bridge_match' AND {_HUMAN_GRADES_SQL}
+            ORDER BY id ASC
+            """
         ).fetchall()
         max_ver_row = conn.execute("SELECT MAX(version_id) AS mv FROM calibration_versions").fetchone()
         next_ver = int(max_ver_row["mv"] or 0) + 1
@@ -1549,12 +1755,23 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
     # comparison score with the same set and only the learned settings differ.
     live_dom_ov = get_domain_overrides()
 
-    # Build Golden Surface Dataset with anti-overfitting holdout split when >= 6 rated items exist
+    # Golden surface set: every answer a person labelled. With enough of them, every second
+    # one is held out, few-shots are learned from the rest, and the held-out half is the score.
     labeled_framing_rows = [r for r in surf_ann_rows if r["human_framing"] in VALID_FRAMINGS]
-    use_holdout = len(labeled_framing_rows) >= 6
+    active_few_shots = list(active_cal.get("framing_few_shots") or [])
+    use_holdout = len(labeled_framing_rows) >= MIN_FRAMING_LABELS_FOR_FEWSHOTS
+    framing_learning_skipped_reason = (
+        ""
+        if use_holdout
+        else (
+            f"Judge examples left unchanged: learning them needs at least "
+            f"{MIN_FRAMING_LABELS_FOR_FEWSHOTS} graded answers so half can be held out "
+            f"(have {len(labeled_framing_rows)})."
+        )
+    )
 
     surface_eval_rows: list[dict[str, Any]] = []
-    candidate_few_shots: list[dict[str, Any]] = []
+    learned_few_shots: list[dict[str, Any]] = []
 
     for idx, r in enumerate(labeled_framing_rows):
         is_holdout = bool(use_holdout and idx % 2 == 1)
@@ -1573,8 +1790,8 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
                 "is_holdout": is_holdout,
             }
         )
-        if not is_holdout and (cur_label != h_label or str(r["note"] or "").strip()):
-            candidate_few_shots.append(
+        if use_holdout and not is_holdout and (cur_label != h_label or str(r["note"] or "").strip()):
+            learned_few_shots.append(
                 {
                     "prompt_text": str(r["full_prompt"])[:160],
                     "answer_excerpt": raw_md[:240],
@@ -1584,12 +1801,13 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
                 }
             )
 
-    if not candidate_few_shots:
-        candidate_few_shots = list(active_cal.get("framing_few_shots") or [])
+    if not learned_few_shots:
+        candidate_few_shots = active_few_shots
     else:
         # Prioritize examples with explanatory notes, keep up to 6
-        candidate_few_shots.sort(key=lambda x: 1 if x.get("note") else 0, reverse=True)
-        candidate_few_shots = candidate_few_shots[:6]
+        learned_few_shots.sort(key=lambda x: 1 if x.get("note") else 0, reverse=True)
+        candidate_few_shots = learned_few_shots[:6]
+    framing_changed = candidate_few_shots != active_few_shots
 
     # Build Golden Bridge Dataset, then tune thresholds on one half and score them on the other.
     # Every decision here comes from the production matcher (bridge._GscMatchIndex).
@@ -1665,6 +1883,7 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
         bridge_before = _bridge_label_metrics(bridge_holdout_rows, cur_thresholds, matcher)
         bridge_after = _bridge_label_metrics(bridge_holdout_rows, best_thresholds, matcher)
     best_emb, best_tok, best_veto = best_thresholds
+    bridge_changed = best_thresholds != cur_thresholds
 
     # What the change does to the whole bridge, beyond the graded pairs
     links_before = await asyncio.to_thread(
@@ -1676,7 +1895,7 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
     )
     links_after = (
         links_before
-        if best_thresholds == cur_thresholds
+        if not bridge_changed
         else await asyncio.to_thread(
             count_fanout_links,
             matcher,
@@ -1686,12 +1905,13 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
         )
     )
 
-    # Evaluate Active (vK) vs Candidate (vK+1) on Golden Surface Set (and publish formal Weave Evaluation when online)
+    # Score the active judge against the human grades, and the candidate too when its examples
+    # differ. Logged as Weave Evaluations when Weave is connected, scored locally otherwise.
     active_surf_model = SurfaceScorerCandidateModel(
         version_label=active_cal["label"],
         calibration_version=int(active_cal["version_id"]),
         domain_overrides=live_dom_ov,
-        framing_few_shots=active_cal.get("framing_few_shots") or [],
+        framing_few_shots=active_few_shots,
     )
     cand_label = f"v{next_ver} (Human-Calibrated)"
     cand_surf_model = SurfaceScorerCandidateModel(
@@ -1701,69 +1921,95 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
         framing_few_shots=candidate_few_shots,
     )
 
-    client = ensure_weave_ready()
     weave_eval_url = get_weave_urls()["evaluations_url"]
+    surface_weave_eval: Any = None
+    if surface_eval_rows and ensure_weave_ready() is not None:
+        try:
+            ds_ref = weave.publish(weave.Dataset(name="golden-surface-judgments", rows=surface_eval_rows))
+            surface_weave_eval = weave.Evaluation(
+                name="seo-surface-judge-calibration",
+                dataset=ds_ref,
+                scorers=[surface_human_agreement_scorer],
+            )
+        except Exception as exc:
+            logger.warning("Online Weave surface evaluation fallback to local: %s", redact_secrets(exc))
+
+    async def _score_framing(model: Any, display_name: str) -> tuple[float, float | None]:
+        """(agreement on every graded answer, agreement on the held-out half or None)."""
+        nonlocal surface_weave_eval
+        if surface_weave_eval is not None:
+            try:
+                res = await surface_weave_eval.evaluate(model, __weave={"display_name": display_name})
+                sc = res.get("surface_human_agreement_scorer") or {}
+                overall = float((sc.get("framing_agreement") or {}).get("true_fraction", 0.0))
+                held = (
+                    float((sc.get("holdout_framing_agreement") or {}).get("true_fraction", 0.0))
+                    if use_holdout
+                    else None
+                )
+                return overall, held
+            except Exception as exc:
+                logger.warning("Online Weave surface evaluation fallback to local: %s", redact_secrets(exc))
+                surface_weave_eval = None
+        hits = held_hits = held_total = 0
+        for row in surface_eval_rows:
+            pred = await model.predict(
+                row["prompt_text"], row["surface"], row["raw_markdown"], row["citations"], row["brand"]
+            )
+            ok = pred["framing"] == row["human_framing"]
+            hits += int(ok)
+            if row["is_holdout"]:
+                held_total += 1
+                held_hits += int(ok)
+        return (
+            round(hits / len(surface_eval_rows), 4),
+            round(held_hits / held_total, 4) if held_total else None,
+        )
 
     surf_before_acc = 1.0
     surf_after_acc = 1.0
     holdout_before_acc: float | None = None
     holdout_after_acc: float | None = None
+    holdout_count = sum(1 for r in surface_eval_rows if r["is_holdout"])
+    framing_gate: dict[str, Any] = {
+        "outcome": "no_grades"
+        if not surface_eval_rows
+        else ("too_few_grades" if framing_learning_skipped_reason else "unchanged"),
+        "noise": None,
+        "min_gain": None,
+    }
+
+    def _refuse_if_judge_failed() -> None:
+        judge_failures = _judge_failure_count - judge_failures_at_start
+        if judge_failures:
+            raise RuntimeError(
+                f"The framing judge failed on {judge_failures} judgment(s) during this calibration run "
+                f"and the rule-based fallback answered instead ({_judge_last_error}). The comparison is "
+                f"not valid, so no version was created. Fix the judge error and run calibration again."
+            )
 
     if surface_eval_rows:
-        if client is not None:
-            try:
-                ds_obj = weave.Dataset(name="golden-surface-judgments", rows=surface_eval_rows)
-                ds_ref = weave.publish(ds_obj)
-                ev = weave.Evaluation(
-                    name="seo-surface-judge-calibration",
-                    dataset=ds_ref,
-                    scorers=[surface_human_agreement_scorer],
-                )
-                s_base = await ev.evaluate(
-                    active_surf_model,
-                    __weave={"display_name": f"Surface Judge | {active_cal['label']}"},
-                )
-                s_cand = await ev.evaluate(
-                    cand_surf_model,
-                    __weave={"display_name": f"Surface Judge | {cand_label}"},
-                )
-                sc_b = s_base.get("surface_human_agreement_scorer") or {}
-                sc_a = s_cand.get("surface_human_agreement_scorer") or {}
-                surf_before_acc = float((sc_b.get("framing_agreement") or {}).get("true_fraction", 0.0))
-                surf_after_acc = float((sc_a.get("framing_agreement") or {}).get("true_fraction", 0.0))
-                if use_holdout:
-                    holdout_before_acc = float(
-                        (sc_b.get("holdout_framing_agreement") or {}).get("true_fraction", 0.0)
-                    )
-                    holdout_after_acc = float(
-                        (sc_a.get("holdout_framing_agreement") or {}).get("true_fraction", 0.0)
-                    )
-            except Exception as exc:
-                logger.warning("Online Weave surface evaluation fallback to local: %s", redact_secrets(exc))
-                client = None
-
-        if client is None:
-            b_hits = a_hits = hb_hits = ha_hits = h_total = 0
-            for row in surface_eval_rows:
-                pb = await active_surf_model.predict(
-                    row["prompt_text"], row["surface"], row["raw_markdown"], row["citations"], row["brand"]
-                )
-                pa = await cand_surf_model.predict(
-                    row["prompt_text"], row["surface"], row["raw_markdown"], row["citations"], row["brand"]
-                )
-                ok_b = pb["framing"] == row["human_framing"]
-                ok_a = pa["framing"] == row["human_framing"]
-                b_hits += int(ok_b)
-                a_hits += int(ok_a)
-                if row["is_holdout"]:
-                    h_total += 1
-                    hb_hits += int(ok_b)
-                    ha_hits += int(ok_a)
-            surf_before_acc = round(b_hits / len(surface_eval_rows), 4)
-            surf_after_acc = round(a_hits / len(surface_eval_rows), 4)
-            if h_total > 0:
-                holdout_before_acc = round(hb_hits / h_total, 4)
-                holdout_after_acc = round(ha_hits / h_total, 4)
+        active_display = f"Surface Judge | {active_cal['label']}"
+        first_overall, first_held = await _score_framing(active_surf_model, active_display)
+        # Stop here rather than spend the remaining judge calls on a run that cannot count
+        _refuse_if_judge_failed()
+        surf_before_acc = surf_after_acc = first_overall
+        holdout_before_acc = holdout_after_acc = first_held
+        if framing_changed:
+            # Learning requires a holdout, so the held-out half is always the score here
+            second_overall, second_held = await _score_framing(
+                active_surf_model, f"{active_display} (repeat, to measure judge noise)"
+            )
+            surf_after_acc, holdout_after_acc = await _score_framing(
+                cand_surf_model, f"Surface Judge | {cand_label}"
+            )
+            surf_before_acc = (first_overall + second_overall) / 2
+            framing_gate = _framing_gate(
+                [float(first_held or 0.0), float(second_held or 0.0)],
+                float(holdout_after_acc or 0.0),
+                holdout_count,
+            )
+            holdout_before_acc = framing_gate["before"]
 
     if bridge_eval_rows and ensure_weave_ready() is not None:
         _calibration_matcher = matcher
@@ -1783,15 +2029,16 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
                 ),
                 __weave={"display_name": f"Bridge Matcher | {active_cal['label']}"},
             )
-            await b_ev.evaluate(
-                BridgeMatcherCandidateModel(
-                    version_label=cand_label,
-                    min_embedding_score=best_emb,
-                    min_token_score=best_tok,
-                    embedding_veto_floor=best_veto,
-                ),
-                __weave={"display_name": f"Bridge Matcher | {cand_label}"},
-            )
+            if bridge_changed:
+                await b_ev.evaluate(
+                    BridgeMatcherCandidateModel(
+                        version_label=cand_label,
+                        min_embedding_score=best_emb,
+                        min_token_score=best_tok,
+                        embedding_veto_floor=best_veto,
+                    ),
+                    __weave={"display_name": f"Bridge Matcher | {cand_label}"},
+                )
         except Exception as exc:
             logger.warning("Online Weave bridge eval skipped: %s", redact_secrets(exc))
         finally:
@@ -1800,7 +2047,7 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
     # Fast 12-Prompt Canary Comparison on stored runs (shows concrete flips without running all 226 prompts!)
     # Re-judging is only informative when the framing judge itself changed. With identical
     # few-shots any difference would be LLM run-to-run noise, not an effect of calibration.
-    judge_changed = candidate_few_shots != list(active_cal.get("framing_few_shots") or [])
+    judge_changed = framing_changed
     canary_flips: list[dict[str, Any]] = []
     if canary_ids and judge_changed:
         placeholders = ",".join("?" for _ in canary_ids)
@@ -1838,35 +2085,62 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
                     }
                 )
 
-    judge_failures = _judge_failure_count - judge_failures_at_start
-    if judge_failures:
-        raise RuntimeError(
-            f"The framing judge failed on {judge_failures} judgment(s) during this calibration run "
-            f"and the rule-based fallback answered instead ({_judge_last_error}). The comparison is "
-            f"not valid, so no version was created. Fix the judge error and run calibration again."
-        )
+    _refuse_if_judge_failed()
 
-    # Automatic Regression Gate
-    primary_surf_before = holdout_before_acc if holdout_before_acc is not None else surf_before_acc
-    primary_surf_after = holdout_after_acc if holdout_after_acc is not None else surf_after_acc
-    # Each part is gated on its own, so a gain in framing cannot hide a loss in the bridge.
-    # The bridge only counts when its thresholds were actually re-tuned and scored on a holdout.
-    surface_regressed = primary_surf_after < (primary_surf_before - 0.001)
-    bridge_regressed = (
+    # Gate. Each part is decided on its own, so a gain in one cannot hide a loss in the other
+    # and a rejected part does not hold the other back.
+    #  - Judge examples are adopted only when they beat the active judge on held-out grades by
+    #    more than the judge's own run-to-run noise.
+    #  - Bridge thresholds are adopted when they were re-tuned and do not score worse on the
+    #    held-out grades (the matcher is deterministic, so there is no noise to allow for).
+    surface_regressed = framing_changed and framing_gate["outcome"] == "regressed"
+    framing_accepted = framing_changed and framing_gate["outcome"] == "improved"
+    bridge_regressed = bool(
         not bridge_sweep_skipped_reason and bridge_after["f1"] < (bridge_before["f1"] - 0.001)
     )
-    regressed = bool(surface_regressed or bridge_regressed)
-    promoted = bool(force_promote or not regressed)
+    bridge_accepted = bridge_changed and not bridge_regressed
+    no_change = not framing_changed and not bridge_changed
+
+    if no_change:
+        gate_outcome = "no_change"
+        promoted = False
+    elif force_promote:
+        gate_outcome = "forced"
+        promoted = True
+    elif framing_accepted or bridge_accepted:
+        gate_outcome = "promoted"
+        promoted = True
+    else:
+        gate_outcome = "blocked"
+        promoted = False
+    regression_blocked = gate_outcome == "blocked"
+
+    # A blocked or forced version records the full proposal. A promoted one records only the
+    # parts that passed; the part that did not keeps the active setting.
+    keep_all = gate_outcome in ("blocked", "forced")
+    version_few_shots = candidate_few_shots if (keep_all or framing_accepted) else active_few_shots
+    version_thresholds = best_thresholds if (keep_all or bridge_accepted) else cur_thresholds
 
     eval_summary = {
         "compared_against_version": active_cal["version_id"],
         "compared_against_label": active_cal["label"],
+        "judge_settings": get_judge_settings(),
         "rated_surface_count": len(surface_eval_rows),
         "rated_bridge_count": len(bridge_eval_rows),
         "surface_framing_agreement_before": round(surf_before_acc, 4),
         "surface_framing_agreement_after": round(surf_after_acc, 4),
         "holdout_agreement_before": round(holdout_before_acc, 4) if holdout_before_acc is not None else None,
         "holdout_agreement_after": round(holdout_after_acc, 4) if holdout_after_acc is not None else None,
+        "framing_holdout_count": holdout_count,
+        # no_grades | too_few_grades | unchanged | improved | inconclusive | regressed
+        "framing_outcome": framing_gate["outcome"],
+        # Gap between two scores of the active judge on the same held-out grades, and the
+        # gain a candidate needed to count as an improvement. None when nothing was compared.
+        "framing_noise": framing_gate["noise"],
+        "framing_min_gain": framing_gate["min_gain"],
+        "framing_learning_skipped_reason": framing_learning_skipped_reason,
+        "framing_few_shots_proposed": len(candidate_few_shots) if framing_changed else 0,
+        "framing_few_shots_adopted": bool(framing_changed and (framing_accepted or gate_outcome == "forced")),
         "surface_regressed": bool(surface_regressed),
         # Scored on the held-out half when thresholds were re-tuned, otherwise on every
         # scoreable grade under the unchanged thresholds (see bridge_sweep_skipped_reason)
@@ -1881,6 +2155,7 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
         "bridge_stale_label_count": stale_bridge_labels,
         "bridge_thresholds_before": list(cur_thresholds),
         "bridge_thresholds_after": list(best_thresholds),
+        "bridge_thresholds_adopted": bool(bridge_changed and (bridge_accepted or gate_outcome == "forced")),
         "fanout_total": links_before["fanouts"],
         "fanout_links_before": links_before["linked"],
         "fanout_links_after": links_after["linked"],
@@ -1888,9 +2163,24 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
         "canary_prompt_count": len(canary_ids),
         "canary_flips": canary_flips[:10],
         "weave_synced": sync_stats,
+        # no_change | promoted | blocked | forced
+        "gate_outcome": gate_outcome,
         "promoted": promoted,
-        "regression_blocked": bool(regressed and not force_promote),
+        "regression_blocked": regression_blocked,
     }
+
+    if no_change:
+        # The grades gave no reason to move a setting, so there is nothing to version. The
+        # scores above still say how well the active settings agree with the people who graded.
+        return {
+            "new_version_id": None,
+            "no_change": True,
+            "promoted": False,
+            "regression_blocked": False,
+            "active_calibration": active_cal,
+            "eval_summary": eval_summary,
+            "weave_eval_url": weave_eval_url,
+        }
 
     with get_conn() as conn:
         if promoted:
@@ -1908,25 +2198,26 @@ async def run_calibration_cycle(*, force_promote: bool = False) -> dict[str, Any
             (
                 next_ver,
                 cand_label,
-                best_emb,
-                best_tok,
-                best_veto,
+                version_thresholds[0],
+                version_thresholds[1],
+                version_thresholds[2],
                 # The next three are records of what was in force at creation, kept for audit
                 json.dumps(live_dom_ov),
-                json.dumps(candidate_few_shots),
+                json.dumps(version_few_shots),
                 json.dumps(canary_ids),
                 json.dumps(get_app_state("cohort_dataset_refs", {})),
                 json.dumps(eval_summary),
                 weave_eval_url,
-                1 if (regressed and not force_promote) else 0,
+                1 if regression_blocked else 0,
                 1 if promoted else 0,
             ),
         )
 
     return {
         "new_version_id": next_ver,
+        "no_change": False,
         "promoted": promoted,
-        "regression_blocked": bool(regressed and not force_promote),
+        "regression_blocked": regression_blocked,
         "active_calibration": get_active_calibration(),
         "eval_summary": eval_summary,
         "weave_eval_url": weave_eval_url,
@@ -2045,12 +2336,15 @@ class StoredCohortSnapshotModel(weave.Model):
                 """,
                 (prompt_id,),
             ).fetchall()
+        surface_grades, _ = load_annotations_lookup()
         surfaces_out: dict[str, Any] = {}
         for r in rows:
+            # Where a person graded the run, their label is the framing, not the judge's
+            grade = surface_grades.get(int(r["id"])) or {}
             surfaces_out[str(r["surface"])] = {
                 "brand_mentioned": bool(r["brand_mentioned"]),
                 "brand_cited": bool(r["brand_cited"]),
-                "framing": str(r["framing"] or "not_mentioned"),
+                "framing": str(grade.get("human_framing") or r["framing"] or "not_mentioned"),
                 "citations": jloads(r["citations_json"], []),
             }
         return {"prompt_id": prompt_id, "prompt_text": prompt_text, "surfaces": surfaces_out}
@@ -2194,6 +2488,7 @@ async def backfill_stored_runs_to_weave(
                 """
                 UPDATE prompt_runs
                 SET brand_cited = ?, citations_json = ?, framing = ?, framing_rationale = ?,
+                    framing_votes_json = ?,
                     weave_call_id = CASE WHEN ? != '' THEN ? ELSE weave_call_id END,
                     weave_trace_url = CASE WHEN ? != '' THEN ? ELSE weave_trace_url END
                 WHERE id = ?
@@ -2203,6 +2498,7 @@ async def backfill_stored_runs_to_weave(
                     json.dumps(judged["citations"]),
                     judged["framing"],
                     judged["framing_rationale"],
+                    json.dumps(judged.get("framing_votes") or {}),
                     judged["weave_call_id"],
                     judged["weave_call_id"],
                     judged["weave_trace_url"],
@@ -2292,7 +2588,8 @@ async def rejudge_unjudged_framing(*, limit: int = 60, concurrency: int = 4) -> 
             return
         try:
             async with slots:
-                label, rationale = await _llm_brand_framing(
+                # Same procedure as a scan: several passes, majority label
+                label, rationale, votes = await judge_brand_framing(
                     prompt_text=str(r["prompt_text"]),
                     raw_markdown=raw_md,
                     scored=scored,
@@ -2304,8 +2601,8 @@ async def rejudge_unjudged_framing(*, limit: int = 60, concurrency: int = 4) -> 
             return
         with get_conn() as conn:
             conn.execute(
-                "UPDATE prompt_runs SET framing = ?, framing_rationale = ? WHERE id = ?",
-                (label, rationale, int(r["id"])),
+                "UPDATE prompt_runs SET framing = ?, framing_rationale = ?, framing_votes_json = ? WHERE id = ?",
+                (label, rationale, json.dumps(votes), int(r["id"])),
             )
         judged += 1
 
@@ -2332,7 +2629,16 @@ def get_weave_calibration_state() -> dict[str, Any]:
     versions = list_calibration_versions()
     annotations = list_human_annotations(limit=60)
     with get_conn() as conn:
-        annotation_total = int(conn.execute("SELECT COUNT(*) AS c FROM human_annotations").fetchone()["c"])
+        annotation_total = int(
+            conn.execute(
+                f"SELECT COUNT(*) AS c FROM human_annotations WHERE {_HUMAN_GRADES_SQL}"
+            ).fetchone()["c"]
+        )
+        agent_total = int(
+            conn.execute(
+                f"SELECT COUNT(*) AS c FROM human_annotations WHERE NOT ({_HUMAN_GRADES_SQL})"
+            ).fetchone()["c"]
+        )
     canary_ids = ensure_canary_prompt_ids(12)
     urls = get_weave_urls()
     return {
@@ -2343,23 +2649,32 @@ def get_weave_calibration_state() -> dict[str, Any]:
         "versions": versions,
         # Live human domain corrections; the same under every calibration version
         "domain_overrides": get_domain_overrides(),
-        # `annotations` is only the latest page; the count covers all grades
+        # `annotations` is only the latest page; the count covers all grades made by people.
+        # Agent suggestions (source 'mcp') are listed with them but counted separately.
         "annotation_count": annotation_total,
+        "agent_suggestion_count": agent_total,
         "annotations": annotations,
+        "judge_settings": get_judge_settings(),
+        "min_framing_labels_for_fewshots": MIN_FRAMING_LABELS_FOR_FEWSHOTS,
         "canary_prompt_ids": canary_ids,
     }
 
 
 def list_weave_disagreements() -> list[dict[str, Any]]:
-    """Returns human-graded items where the scorer disagreed or a correction note was left (for MCP / coding agents)."""
+    """Returns human-graded items where the scorer disagreed or a correction note was left (for MCP / coding agents).
+
+    An agent's own suggestions are left out: they are not a person's verdict, and an agent
+    reading this list would otherwise be shown its earlier guesses as if a person had made them.
+    """
     out: list[dict[str, Any]] = []
     with get_conn() as conn:
         s_rows = conn.execute(
-            """
+            f"""
             SELECT ha.*, pr.surface, pr.framing AS model_framing, pr.rank_display, p.prompt_text AS full_prompt
             FROM human_annotations ha
             LEFT JOIN prompt_runs pr ON pr.id = ha.prompt_run_id
             LEFT JOIN prompts p ON p.id = pr.prompt_id
+            WHERE ha.{_HUMAN_GRADES_SQL}
             ORDER BY ha.id DESC
             """
         ).fetchall()

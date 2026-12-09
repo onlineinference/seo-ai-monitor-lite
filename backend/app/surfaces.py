@@ -453,6 +453,7 @@ async def run_ai_overview_surface(
         "brand_organic_position": scored["brand_organic_position"],
         "framing": scored["framing"],
         "framing_rationale": scored["framing_rationale"],
+        "framing_votes": scored.get("framing_votes") or {},
         "weave_call_id": scored["weave_call_id"],
         "weave_trace_url": scored["weave_trace_url"],
         "citations": scored["citations"],
@@ -519,6 +520,7 @@ async def run_ai_mode_surface(
         "brand_organic_position": None,
         "framing": scored["framing"],
         "framing_rationale": scored["framing_rationale"],
+        "framing_votes": scored.get("framing_votes") or {},
         "weave_call_id": scored["weave_call_id"],
         "weave_trace_url": scored["weave_trace_url"],
         "citations": scored["citations"],
@@ -631,6 +633,7 @@ async def run_chatgpt_surface(
         "brand_organic_position": None,
         "framing": scored["framing"],
         "framing_rationale": scored["framing_rationale"],
+        "framing_votes": scored.get("framing_votes") or {},
         "weave_call_id": scored["weave_call_id"],
         "weave_trace_url": scored["weave_trace_url"],
         "citations": scored["citations"],
@@ -696,9 +699,9 @@ async def run_and_save_prompt_surfaces(
                     competitor_mention_count, rank_display, brand_cited, brand_organic_position,
                     citations_json, fanout_queries_json, organic_top10_json,
                     paa_questions_json, serp_features_json, framing, framing_rationale,
-                    weave_call_id, weave_trace_url, latency_ms
+                    framing_votes_json, weave_call_id, weave_trace_url, latency_ms
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     prompt_id,
@@ -722,6 +725,7 @@ async def run_and_save_prompt_surfaces(
                     json.dumps(res["serp_features"]),
                     res.get("framing", "not_mentioned"),
                     res.get("framing_rationale", ""),
+                    json.dumps(res.get("framing_votes") or {}),
                     res.get("weave_call_id", ""),
                     res.get("weave_trace_url", ""),
                     res["latency_ms"],

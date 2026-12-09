@@ -37,9 +37,11 @@ from app.bridge import (
     bulk_upsert_prompts,
     compute_opportunities,
     ensure_semantic_embeddings,
+    get_comparison_window,
     get_embedding_status,
     get_keyword_bridge,
     get_prompt_detail,
+    get_query_metrics_source,
     list_prompts_matrix,
     parse_bulk_prompts_text,
     synthesize_prompts_from_gsc,
@@ -281,7 +283,10 @@ async def api_status() -> dict[str, Any]:
     with get_conn() as conn:
         gsc_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM gsc_rows").fetchone()["cnt"]
         prompt_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM prompts").fetchone()["cnt"]
-        ann_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM human_annotations").fetchone()["cnt"]
+        # Grades made by people; agent suggestions submitted over MCP are not counted
+        ann_cnt = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM human_annotations WHERE source != 'mcp'"
+        ).fetchone()["cnt"]
     return {
         "openai_configured": bool(s.openai_api_key),
         "serpapi_configured": bool(s.serpapi_key),
@@ -297,6 +302,8 @@ async def api_status() -> dict[str, Any]:
         "openai_model": s.openai_model,
         "gsc_row_count": int(gsc_cnt),
         "gsc_data_mode": get_gsc_data_mode(),
+        "gsc_comparison_window": get_comparison_window(),
+        "gsc_query_metrics_source": get_query_metrics_source(),
         "last_gsc_sync": get_app_state("last_gsc_sync"),
         "embedding_status": get_embedding_status(),
         "prompt_count": int(prompt_cnt),

@@ -1064,6 +1064,31 @@ export function PromptMonitorTab({
                                   {FRAMING_SHORT_LABELS[run.framing || "not_mentioned"] ||
                                     run.framing}
                                 </span>
+                                {run.human_annotation?.human_framing ? (
+                                  <span
+                                    className="text-[10px] text-emerald-300"
+                                    title={`Graded by a person. The judge said: ${run.model_framing || "n/a"}`}
+                                  >
+                                    human grade
+                                  </span>
+                                ) : (
+                                  (() => {
+                                    const votes: Record<string, number> = run.framing_votes || {};
+                                    const total = Object.values(votes).reduce((a, b) => a + b, 0);
+                                    if (total < 2) return null;
+                                    const agreed = votes[run.model_framing || run.framing] || 0;
+                                    return (
+                                      <span
+                                        className={`text-[10px] ${agreed === total ? "text-slate-500" : "text-amber-300"}`}
+                                        title={Object.entries(votes)
+                                          .map(([label, n]) => `${label}: ${n}`)
+                                          .join(" · ")}
+                                      >
+                                        {agreed}/{total} judge passes
+                                      </span>
+                                    );
+                                  })()
+                                )}
                               </div>
                               {run.framing_rationale && (
                                 <span className="text-[10px] text-slate-400 italic">
